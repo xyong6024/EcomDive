@@ -1,10 +1,10 @@
 # ⚡ EcomDive
 
 **The AI-Native Autonomous Store Operator for Cross-Border E-Commerce.**  
-**跨境电商版 Skydive — 新一代 AI 全自动视觉巡检与运营决策中枢。**
+**跨境电商版 Skydive — 基于纯视觉 Computer-Use 的全自动 AI 店铺巡检与运营决策中枢。**
 
 > 无需浏览器插件、无需店铺 API 授权、无需 CDP 注入。  
-> **EcomDive** 通过纯视觉 Computer-Use 引擎像真人一样观察并操作多平台后台，自主完成窗口发现、入口检索、跨模块排查与利润核算，将 30 分钟的人工巡店压缩为 **3 分钟全自动 AI 深度审计**，并直接交付可执行工单、定时提醒、主图素材与批量 CSV。
+> **EcomDive** 通过多模态视觉大模型 + 纯 Win32 物理输入接管桌面，像资深操盘手一样自主发现窗口、检索入口、跨模块深挖 **履约 / 流量 / 价格 / 财务结算** 异常，把 30 分钟的人工巡店压缩为 **3 分钟 AI 全自动深度审计**，并闭环交付可执行工单、定时提醒、主图素材与批量 CSV。
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-cyan.svg)
 ![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)
@@ -13,11 +13,32 @@
 
 ---
 
+## ⚡ 技术优势：为什么说是「跨境电商版 Skydive」？
+
+| 维度 | 传统 ERP / 爬虫插件 | 固定脚本 RPA | **EcomDive（AI 视觉智能体）** |
+| :--- | :--- | :--- | :--- |
+| **接入方式** | 必须申请 API 授权 / 装插件 | 绑定 DOM / XPath 选择器 | **0 插件、0 授权、0 注入（纯视觉 + 物理鼠键）** |
+| **风控安全** | 插件指纹/接口限流易关联 | 易被前端反爬与改版打断 | **纯 Win32 `SendInput` 物理操作，默认严格只读** |
+| **跨平台泛化** | 每家平台重写一套对接 | 改版即失效、维护成本极高 | **多模态大脑直看屏幕，天然覆盖 10+ 跨境平台** |
+| **异常处理** | 遇弹窗/缺路径直接报错 | 卡死在固定步骤 | **自主换搜索引擎 / 切标签 / 遇登录触发人工接管** |
+| **知识进化** | 规则写死在代码里 | 不具备业务理解能力 | **硬/软双层经验库 + 动态成本表检索，越用越聪明** |
+
+### 核心工程亮点
+- **🧠 Autonomous Vision Planning**：采用「静态红线前缀（吃满 **Prompt Caching**）+ `current_goal` 阶段目标规划 + **`0–1000` 归一化视觉坐标** + **本地帧差稳定检测**」架构，告别死等与跑偏，兼顾深度与低 Token 消耗。
+- **🛡️ Physical-Level Anti-Interference**：
+  - **`WDA_EXCLUDEFROMCAPTURE` 防截图**：悬浮球、HUD 与状态栏肉眼清晰可见，AI 视觉截屏 100% 隐身；
+  - **Click-Through 状态栏**：巡检期间所有点击直接穿透到底层翻页/按钮，鼠标悬停自动平滑半透明；
+  - **Global Kill Switch**：默认 `Ctrl+Alt+S` 系统级全局急停（支持自定义），无需抢鼠标一秒中止。
+- **🔒 Private-First Model Gateway**：所有 API Key、成本底表与巡检记录 100% 驻留私有节点（客户端零密钥落地），无缝兼容 **Google Gemini** 与任意 **OpenAI 兼容接口**（GPT / Claude / DeepSeek / Qwen 等），裸域名自动补 `/v1`，内置重试与 Token 成本追踪。
+- **🎨 End-to-End AI Deliverables**：巡检完成后自动拆解当日工单与未来节点提醒，支持联动生图模型（如 `gpt-image-2.6-sunburst` / Nano Banana）产出高点击主图与批量 CSV。
+
+---
+
 ## 📸 Interface Preview
 
-### Floating Orb — 常驻桌面发光呼吸球
+### Floating Orb — 常驻桌面发光呼吸球（透明无边框 / 4× 超采样）
 <p align="left">
-  <img src="docs/screenshots/orb.png" alt="EcomDive Floating Orb" width="160" />
+  <img src="docs/screenshots/orb.png" alt="EcomDive Floating Orb" width="128" />
 </p>
 
 ### AI Copilot HUD — 透明玻璃悬浮胶囊与对话抽屉
@@ -27,32 +48,8 @@
 
 ### Private Control Plane — 私有化数据决策看板
 <p align="left">
-  <img src="docs/screenshots/boss_console.jpg" alt="EcomDive Control Plane" width="900" />
+  <img src="docs/screenshots/boss_console.png" alt="EcomDive Control Plane" width="900" />
 </p>
-
----
-
-## 🔥 Core Capabilities
-
-### 1. Autonomous Computer-Use（零插件纯视觉巡检）
-- 基于纯 Win32 `SendInput` 物理输入原语，**0 浏览器插件、0 调试协议注入、0 风控侵入**；
-- 原生适配 Amazon、SHEIN、Temu、Walmart、TikTok Shop、Wayfair、eBay、Cdiscount、AliExpress、Shopify 等主流平台（含紫鸟防关联环境）；
-- 采用 **Static Prefix（吃满 Prompt Caching）+ `current_goal` 阶段目标规划 + `0–1000` 归一化视觉坐标 + 本地帧差稳定检测**——自主寻路、自动切标签或开启浏览器检索入口，仅在登录 / 验证码等关键节点触发 **Human-in-the-Loop** 协同。
-
-### 2. Defense-in-Depth Safety（默认只读与物理级防干扰）
-- **Strict Read-Only**：自由浏览菜单、检索关键词、查阅价格/营销/财务报表与下载数据；自动拦截保存、发布、改价、下架等写入动作；
-- **Anti-Capture (`WDA_EXCLUDEFROMCAPTURE`)**：悬浮球、HUD 与状态栏肉眼清晰可见，AI 视觉截屏 100% 隐身；
-- **Click-Through Status Pill**：巡检期间鼠标点击直接穿透至底层翻页/按钮，悬停自动平滑半透明；
-- **Global Kill Switch**：默认 `Ctrl+Alt+S` 系统级全局急停（支持自定义），无需抢夺鼠标即可瞬时中止。
-
-### 3. Self-Evolving Knowledge & Data Engine（团队经验与动态资料库）
-- **Dual-Tier Playbooks**：支持 `@经验 ...` 硬规则直通与对话软经验自动提炼去重，严格遵循 `共享红线 > 个人打法` 优先级并支持回收站审计；
-- **Dynamic Schema Query**：接入多工作表 Excel / CSV / DOCX / PDF / MD / TXT，巡检过程中由 AI 自主按字段与条件检索并完成确定性利润/补贴核算；
-- **End-to-End Deliverables**：自动拆解当日工单与未来节点提醒，支持联动生图模型（如 `gpt-image-2.6-sunburst` / Nano Banana）产出高点击主图与批量改价 CSV。
-
-### 4. Private-First & Model-Agnostic（100% 私有化部署与模型网关）
-- 所有 API Key、成本底表、业务数据与巡检录像截图均驻留私有节点，桌面客户端 **零密钥落地**；
-- 统一网关兼容 **Google Gemini** 与任意 **OpenAI 兼容接口**（GPT / Claude / DeepSeek / Qwen 等），支持裸域名自动补 `/v1`、退避重试与 Token 成本追踪。
 
 ---
 
