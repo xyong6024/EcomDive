@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/screenshots/hero_banner.png" alt="EcomDive Hero Banner" width="100%" />
+</p>
+
 # ⚡ EcomDive
 
 **The AI-Native Autonomous Store Operator for Cross-Border E-Commerce.**  
