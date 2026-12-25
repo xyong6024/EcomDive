@@ -1,0 +1,1142 @@
+"""
+Autonomous First-Principles Physical-Mouse Store Inspection Engine (Phase 2).
+- Phase A: Hydrates live context from NAS (monthly cost sheet + Lingxing 3PL real stock/aging + shared experiences).
+- Phase B: Fast Vision Hand-Eye Loop (1280px JPEG ~90KB -> NAS vision_fast model -> Win32 physical_agent SendInput).
+           STRICT READ-ONLY inside platforms; pops borderless yellow/black human-handoff sticker on login/CAPTCHA.
+- Phase C: Pro Brain GM-level Strategic Synthesis -> structured Today's Tasks vs. Future Reminders + Nano Banana auto image gen.
+- Phase D: Atomic commit to NAS (/api/inspection/commit) so tasks appear instantly on both Ops Drawer & Boss Console.
+"""
+
+import base64
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import httpx
+from PIL import Image, ImageChops, ImageGrab, ImageStat
+
+ZINIAO_PLATFORMS = {"AMAZON", "WALMART", "TIKTOK", "WAYFAIR", "EBAY"}
+SEARCH_ALLOW_WORDS = ("搜", "查", "筛选", "关键词", "search", "filter", "query", "help", "sku", "订单号")
+SEARCH_DENY_WORDS = ("价", "库存", "金额", "数量", "密码", "折扣", "标题", "描述", "备注", "price", "stock", "qty", "password", "discount", "title")
+
+# Reuse root physical_agent.py (works both in dev repo and PyInstaller bundle)
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(sys._MEIPASS)
+else:
+    ROOT_DIR = Path(__file__).resolve().parents[2]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import physical_agent  # noqa: E402
+
+FORBIDDEN_WRITE_KEYWORDS = (
+    "保存", "发布", "提交", "上传", "删除", "下架", "确认修改", "改价", "报名提交", "同意扣款",
+    "确认提交", "立即发布", "确认删除", "批量修改", "修改价格", "开启托管", "关闭店铺", "提现", "转账",
+    "save", "publish", "submit", "upload", "delete", "remove", "confirm", "apply changes", "checkout", "pay now",
+)
+
+PLATFORM_PRINCIPLES = {
+    "SHEIN": (
+        "【SHEIN 美区半托管自由探索线索（非死板 SOP，请根据你看到的真实异常自主决定先查哪）】\n"
+        "- 关注线索：官方活动/大促日历与报名锁价规则、履约/待揽收/退货风险、SPU分级(D1/C2/C1)流量断崖、"
+        "结算收入明细（重点核对美区 <$30 订单 $2.99 运费补贴与 GOFO 面单）、前台头部竞品主图与 $29.99 卡位；\n"
+        "- 遇到不确定的活动叠加或定价规则，可主动点开平台帮助中心搜索规则文档；\n"
+        "- 三方海外仓后台标示的库存多为保权重虚标，真实库存/库龄一律以领星 ERP 预警为准。"
+    ),
+    "TEMU": (
+        "【Temu 半托管自由探索线索（非死板 SOP，请根据你看到的真实异常自主决定先查哪）】\n"
+        "- 关注线索：官方活动/秒杀日历与历史最低价校验、履约/轨迹/延迟发货红线、核价预警与流量掉量款、"
+        "财务结算与 <$30 运费补贴、前台同款竞品比价与主图卖点；\n"
+        "- 遇到不确定的核价或活动规则，可主动点开平台帮助中心查证；\n"
+        "- 三方海外仓后台库存多为共享虚标，真实库存/库龄一律以领星 ERP 预警为准。"
+    ),
+}
+
+DEFAULT_PRINCIPLES = (
+    "【跨境店铺第一性原理探索线索（非死板 SOP，请像顶级操盘手一样顺藤摸瓜）】\n"
+    "- 你拥有完全自主决策权：看到任何异常（销量骤降、积压滞销、评分预警、费用异常），自行决定下一步先看官方促销日历、"
+    "去帮助中心查清平台定价/活动红线、进财务流水核实补贴/佣金，还是打开无痕前台看真实竞品；\n"
+    "- 永远顺着“根因”深挖，不要机械点菜单。"
+)
+
+
+def _list_visible_windows() -> List[Dict[str, Any]]:
+    """Enumerate visible top-level desktop windows (title + hwnd) via pure Win32."""
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    results: List[Dict[str, Any]] = []
+    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        length = u32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        u32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if title and not any(skip in title.lower() for skip in ("storecopilot", "program manager", "windows input experience", "nvidia geforce", "shadowedge")):
+            results.append({"hwnd": int(hwnd), "title": title})
+        return True
+
+    u32.EnumWindows(EnumProc(_cb), 0)
+    return results
+
+
+def _activate_hwnd(hwnd: int) -> bool:
+    """Restore (if minimized), bring to foreground, and maximize cleanly."""
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        h = wintypes.HWND(int(hwnd))
+        if u32.IsIconic(h):
+            u32.ShowWindow(h, 9)  # SW_RESTORE
+        # Brief thread-input attach trick so Windows reliably grants foreground focus
+        cur_tid = k32.GetCurrentThreadId()
+        fg = u32.GetForegroundWindow()
+        fg_tid = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if fg_tid and fg_tid != cur_tid:
+            u32.AttachThreadInput(fg_tid, cur_tid, True)
+        u32.ShowWindow(h, 3)  # SW_MAXIMIZE
+        u32.SetForegroundWindow(h)
+        u32.BringWindowToTop(h)
+        if fg_tid and fg_tid != cur_tid:
+            u32.AttachThreadInput(fg_tid, cur_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def _focus_target_window(platform: str, keyword: str = "") -> Optional[str]:
+    """Find and bring the best matching seller/browser window to the foreground."""
+    wins = _list_visible_windows()
+    if not wins:
+        return None
+    plat_low = (platform or "").lower()
+    kw_low = (keyword or "").lower().strip()
+    is_ziniao = (platform or "").upper() in ZINIAO_PLATFORMS
+    alias_map = {
+        "shein": ("shein", "geiwohuo", "sbn", "seller", "商家"),
+        "temu": ("temu", "seller", "卖家"),
+        "amazon": ("amazon", "seller central", "紫鸟", "superbrowser", "ziniao"),
+        "walmart": ("walmart", "seller", "紫鸟", "superbrowser", "ziniao"),
+        "ebay": ("ebay", "seller", "紫鸟", "superbrowser", "ziniao"),
+        "tiktok": ("tiktok", "seller", "紫鸟", "superbrowser", "ziniao"),
+        "wayfair": ("wayfair", "partner", "紫鸟", "superbrowser", "ziniao"),
+        "cdiscount": ("cdiscount", "seller", "octopia"),
+        "aliexpress": ("aliexpress", "速卖通", "seller"),
+        "shopify": ("shopify", "admin"),
+    }
+    aliases = alias_map.get(plat_low, (plat_low,)) if plat_low else ()
+
+    best = None
+    best_score = 0
+    for w in wins:
+        tl = w["title"].lower()
+        # Avoid clicking back into our own IDE/chat app, ShadowEdge, or our own NAS Boss Console tab!
+        if any(
+            b in tl
+            for b in (
+                "antigravity", "visual studio code", "cursor", "powershell", "cmd.exe", "shadowedge",
+                "nas 老板中控台", "跨境店铺 ai 巡检", "127.0.0.1:8088", "localhost:8088",
+            )
+        ):
+            continue
+        score = 0
+        if kw_low and kw_low in tl:
+            score += 100
+        if any(a and a in tl for a in aliases):
+            score += 50
+        if is_ziniao and any(z in tl for z in ("紫鸟", "ziniao", "superbrowser")):
+            score += 35
+        # Only add small browser tie-breaker when platform/keyword ALREADY matched (never hijack unrelated tabs like Douyin!)
+        if score > 0 and any(br in tl for br in ("google chrome", "microsoft edge", "mozilla firefox", "紫鸟", "superbrowser")):
+            score += 15
+        if score > best_score:
+            best_score = score
+            best = w
+
+    if best and best_score >= 35:
+        if _activate_hwnd(best["hwnd"]):
+            time.sleep(0.6)
+            return best["title"]
+    return None
+
+
+def _find_chrome_exe() -> Optional[str]:
+    """Locate Chrome across system, per-user LOCALAPPDATA, PATH, and Windows Registry App Paths."""
+    import os
+    import shutil
+
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / r"Google\Chrome\Application\chrome.exe"),
+    ]
+    for exe in candidates:
+        if exe and Path(exe).exists():
+            return exe
+    found = shutil.which("chrome") or shutil.which("chrome.exe")
+    if found:
+        return found
+    try:
+        import winreg
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                    val, _ = winreg.QueryValueEx(k, "")
+                    if val and Path(val).exists():
+                        return str(val)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return None
+
+
+def _find_edge_exe() -> Optional[str]:
+    import os
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / r"Microsoft\Edge\Application\msedge.exe"),
+    ]
+    for exe in candidates:
+        if exe and Path(exe).exists():
+            return exe
+    return None
+
+
+def _open_url_normal(url: str):
+    """Open a regular browser window/tab (reuses normal Chrome/Edge login sessions)."""
+    if not url or not url.startswith(("http://", "https://")):
+        return
+    exe = _find_chrome_exe()
+    if exe:
+        subprocess.Popen([exe, "--new-window", url])
+        return
+    subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+
+
+SAFE_HOTKEYS = {
+    "esc", "escape", "ctrl+t", "ctrl+tab", "ctrl+shift+tab", "alt+tab",
+    "pgdn", "pgup", "pagedown", "pageup", "f5", "ctrl+r", "ctrl+l",
+}
+
+
+def _open_incognito_url(url: str):
+    """Open a clean Chrome Incognito (or Edge InPrivate) window."""
+    if not url or not url.startswith(("http://", "https://")):
+        return
+    chrome = _find_chrome_exe()
+    if chrome:
+        subprocess.Popen([chrome, "--incognito", "--new-window", url])
+        return
+    edge = _find_edge_exe()
+    if edge:
+        subprocess.Popen([edge, "--inprivate", "--new-window", url])
+        return
+    subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+
+
+def _grab_tiny_luma(size=(160, 90)) -> Image.Image:
+    """Fast ~1-2ms grayscale thumbnail for local frame-stability / diff checks (zero LLM cost)."""
+    return ImageGrab.grab().convert("L").resize(size, Image.Resampling.BILINEAR)
+
+
+def _mean_frame_diff(a: Image.Image, b: Image.Image) -> float:
+    """Mean absolute pixel delta (0-255) between two tiny grayscale frames."""
+    diff = ImageChops.difference(a, b)
+    stat = ImageStat.Stat(diff)
+    return float(stat.mean[0]) if stat.mean else 0.0
+
+
+def _wait_for_screen_settle(
+    min_wait: float = 0.35,
+    max_wait: float = 3.2,
+    poll_interval: float = 0.22,
+    stable_threshold: float = 1.6,
+    stable_needed: int = 2,
+    stop_check: Optional[Callable[[], bool]] = None,
+) -> float:
+    """
+    Wait just long enough for the page to finish updating after a click/scroll/search:
+    - Exits immediately once the screen stops changing for `stable_needed` consecutive checks.
+    - Caps at `max_wait` if a video/spinner keeps animating.
+    - Reacts immediately to `stop_check()` so emergency stop never lags.
+    """
+    t0 = time.time()
+    deadline = t0 + max_wait
+    while time.time() - t0 < min_wait:
+        if stop_check and stop_check():
+            return time.time() - t0
+        time.sleep(min(0.12, min_wait))
+    try:
+        prev = _grab_tiny_luma()
+    except Exception:
+        time.sleep(max(0.2, min(1.2, max_wait - (time.time() - t0))))
+        return time.time() - t0
+
+    stable_hits = 0
+    while time.time() < deadline:
+        if stop_check and stop_check():
+            break
+        time.sleep(poll_interval)
+        try:
+            cur = _grab_tiny_luma()
+            delta = _mean_frame_diff(prev, cur)
+            prev = cur
+        except Exception:
+            break
+        if delta < stable_threshold:
+            stable_hits += 1
+            if stable_hits >= stable_needed:
+                break
+        else:
+            stable_hits = 0
+    return time.time() - t0
+
+
+def capture_compressed_jpeg_b64(max_width: int = 1280, quality: int = 70):
+    """Capture screen and downscale to 1280px JPEG (~80-120KB) + return scale ratio back to real screen."""
+    img = ImageGrab.grab().convert("RGB")
+    orig_w, orig_h = img.size
+    if orig_w > max_width:
+        scale = orig_w / float(max_width)
+        new_h = int(round(orig_h / scale))
+        img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+    else:
+        scale = 1.0
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return b64, scale, (orig_w, orig_h), img.size
+
+
+def _extract_json_block(text: str) -> Optional[dict]:
+    if not text:
+        return None
+    s = text.strip()
+    start = s.find("{")
+    end = s.rfind("}") + 1
+    if start >= 0 and end > start:
+        try:
+            return json.loads(s[start:end])
+        except Exception:
+            return None
+    return None
+
+
+def _is_forbidden_write(reason: str, target_label: str = "") -> bool:
+    """Strictly check the ACTUAL target button/menu label — NOT reason prose where AI writes '严禁点击改价'."""
+    label = (target_label or "").strip().lower()
+    if label:
+        return any(k in label for k in FORBIDDEN_WRITE_KEYWORDS)
+    # Only fall back to reason when target_label is completely empty
+    r_low = (reason or "").lower()
+    return any(k in r_low for k in FORBIDDEN_WRITE_KEYWORDS)
+
+
+def _auth_headers(access_code: str = "") -> Dict[str, str]:
+    return {"X-Access-Code": access_code} if access_code else {}
+
+
+def _fetch_nas_context(client: httpx.Client, nas_url: str, platform: str, operator: str, headers: Dict[str, str]) -> Dict[str, Any]:
+    try:
+        r = client.get(
+            f"{nas_url.rstrip('/')}/api/inspection/context",
+            params={"platform": platform, "operator": operator},
+            headers=headers,
+            timeout=15.0,
+        )
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return {"experiences": [], "open_tasks": [], "scheduled_reminders": [], "price_sheet": {}, "lingxing_3pl": {}, "scan_limits": {}}
+
+
+def _format_resource_catalog(docs: List[Dict[str, Any]]) -> str:
+    """Compact schema catalog of ALL matching NAS docs (every sheet + real column names + row count + sample)."""
+    if not docs:
+        return "（当前平台资料库暂无启用文件）"
+    lines = []
+    for d in docs:
+        lines.append(f"- doc_id={d['id']} | [{d.get('category_label')}] {d['filename']} (共 {d.get('item_count', 0)} 行)")
+        if d.get("note"):
+            lines.append(f"  备注: {d['note']}")
+        for sh in (d.get("sheets") or [])[:10]:
+            hdrs = ", ".join(sh.get("headers") or [])[:180]
+            lines.append(f"  工作表「{sh['name']}」({sh['rows']}行) 列: {hdrs}")
+        if d.get("content_excerpt"):
+            lines.append(f"  正文摘要: {d['content_excerpt'][:260].replace(chr(10), ' ')}")
+    return "\n".join(lines)
+
+
+def _auto_lookup_mentioned_skus(client: httpx.Client, base: str, headers: Dict[str, str], platform: str, text: str) -> List[Dict[str, Any]]:
+    """Safety net: extract SKU-like codes seen during browsing and pull matching rows across ALL cost/3PL sheets."""
+    import re
+    candidates = re.findall(r"\b(?=[A-Z0-9_-]{5,20}\b)(?=.*[A-Z])(?=.*\d)[A-Z0-9_-]+\b", text.upper())
+    uniq = []
+    for c in candidates:
+        if c not in uniq and not c.startswith(("HTTP", "STEP", "YYYY", "GSU1", "UTF")):
+            uniq.append(c)
+        if len(uniq) >= 12:
+            break
+    if not uniq:
+        return []
+    try:
+        r = client.post(
+            f"{base}/api/docs/query",
+            headers=headers,
+            json={"platform": platform, "keyword": ",".join(uniq), "limit": 30},
+            timeout=15.0,
+        )
+        if r.status_code == 200:
+            return r.json().get("results") or []
+    except Exception:
+        pass
+    return []
+
+
+def _is_safe_search_input(reason: str, target_label: str = "") -> bool:
+    combined = f"{reason} {target_label}".lower()
+    if any(k in combined for k in SEARCH_DENY_WORDS):
+        return False
+    return any(k in combined for k in SEARCH_ALLOW_WORDS) or not target_label.strip()
+
+
+def run_quick_scan(
+    nas_url: str,
+    operator: str,
+    platform: str,
+    store_name: str = "",
+    chat_model_id: Optional[int] = None,
+    max_steps: Optional[int] = None,
+    max_minutes: Optional[int] = None,
+    access_code: str = "",
+    stop_event: Optional[threading.Event] = None,
+    on_progress: Optional[Callable[[str, int, int], None]] = None,
+    model_name: str = "",
+    before_capture: Optional[Callable[[], None]] = None,
+    after_capture: Optional[Callable[[], None]] = None,
+    prefer_incognito: bool = False,
+) -> Dict[str, Any]:
+    """
+    Full Autonomous Physical-Mouse Read-Only Inspection Loop:
+    - Auto-detects the real store name directly from the seller backend screenshot (no manual store setup!).
+    - Exposes ALL matching NAS resource docs & sheet schemas so AI decides what to query via action='query_doc'.
+    - Logs every step, safety block, and diagnosis to NAS (/api/scans).
+    """
+    cur_step = 0
+    total_steps = max_steps or 25
+
+    def emit(msg: str, step: Optional[int] = None, total: Optional[int] = None):
+        nonlocal cur_step, total_steps
+        if step is not None:
+            cur_step = step
+        if total is not None:
+            total_steps = total
+        if on_progress:
+            try:
+                on_progress(msg, cur_step, total_steps)
+            except TypeError:
+                on_progress(msg)
+
+    def should_stop() -> bool:
+        return bool(stop_event is not None and stop_event.is_set())
+
+    base = nas_url.rstrip("/")
+    headers = _auth_headers(access_code)
+    principles = PLATFORM_PRINCIPLES.get(platform.upper(), DEFAULT_PRINCIPLES)
+    observations: List[str] = []
+    queried_docs_results: List[Dict[str, Any]] = []
+    steps_log: List[Dict[str, Any]] = []
+    detected_store = (store_name or "").strip()
+    scan_id: Optional[int] = None
+    scan_status = "failed"
+    final_summary = ""
+    added_t = 0
+    added_r = 0
+    started_ts = time.time()
+
+    def _finish_scan(client: httpx.Client):
+        if not scan_id:
+            return
+        try:
+            client.post(
+                f"{base}/api/scans/{scan_id}/finish",
+                headers=headers,
+                json={
+                    "status": scan_status,
+                    "store_name": detected_store,
+                    "summary": final_summary,
+                    "report_md": "\n".join(observations),
+                    "steps": steps_log,
+                    "added_tasks": added_t,
+                    "added_reminders": added_r,
+                },
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+
+    try:
+        with httpx.Client(timeout=75.0, trust_env=False) as client:
+            # ── Phase A: Hydrate live NAS truth + editable limits + dynamic resource catalog ──
+            emit(f"正在连接 NAS 同步 {platform} 经验库、资料库表结构与巡检上限...", 0, total_steps)
+            ctx = _fetch_nas_context(client, base, platform, operator, headers)
+            limits = ctx.get("scan_limits") or {}
+            total_steps = int(max_steps or limits.get("max_steps") or 25)
+            time_budget_min = int(max_minutes or limits.get("max_minutes") or 20)
+            deadline_ts = started_ts + time_budget_min * 60
+
+            try:
+                sr = client.post(
+                    f"{base}/api/scans",
+                    headers=headers,
+                    json={
+                        "operator": operator,
+                        "platform": platform,
+                        "store_name": detected_store or "待自动识别",
+                        "model_name": model_name,
+                    },
+                    timeout=10.0,
+                )
+                if sr.status_code == 200:
+                    scan_id = sr.json().get("id")
+                elif sr.status_code == 403:
+                    return {"ok": False, "auth_error": True, "reply": "终端接入码不正确或未填写，请点击设置填入老板给的接入码。"}
+            except Exception:
+                pass
+
+            exps = ctx.get("experiences") or []
+            exp_cnt = len(exps)
+            ps_info = ctx.get("price_sheet") or {}
+            resource_docs = ctx.get("resource_docs") or []
+            catalog_text = _format_resource_catalog(resource_docs)
+            lx_info = ctx.get("lingxing_3pl") or {}
+            plat_rule = ctx.get("platform_rule") or {}
+            aging_alerts = lx_info.get("aging_alerts_60d") or []
+            low_alerts = lx_info.get("low_stock_alerts") or []
+
+            exp_block = "\n".join(
+                f"- [{e.get('platform')}/{e.get('category')}] {e.get('rule_text')}" for e in exps
+            ) or "（暂无沉淀经验）"
+
+            rule_line = ""
+            if plat_rule:
+                rule_line = (
+                    f"【当前平台可配置经济规则】佣金率 {float(plat_rule.get('commission_rate', 0))*100:.1f}%"
+                    + (
+                        f" | 售价 <{plat_rule['subsidy_threshold']:g} 补贴 +{plat_rule['subsidy_amount']:g}"
+                        if float(plat_rule.get("subsidy_amount", 0) or 0) > 0 and float(plat_rule.get("subsidy_threshold", 0) or 0) > 0
+                        else ""
+                    )
+                    + (f" | {plat_rule['rule_note']}" if plat_rule.get("rule_note") else "")
+                )
+
+            lx_brief_lines = []
+            if aging_alerts:
+                lx_brief_lines.append(
+                    "积压预警(>60天): "
+                    + ", ".join(f"{a['sku']}({a['avail']}件/{a['aging_days']}天)" for a in aging_alerts[:10])
+                )
+            if low_alerts:
+                lx_brief_lines.append(
+                    "断货预警(<=15件): "
+                    + ", ".join(f"{a['sku']}({a['avail']}件)" for a in low_alerts[:10])
+                )
+            lx_brief = "\n".join(lx_brief_lines) if lx_brief_lines else "（暂无领星 3PL 异常预警，如需查库龄可主动 query_doc 查询下方三方仓资料表）"
+
+            emit(
+                f"就绪：经验 {exp_cnt} 条 | 资料库 {len(resource_docs)} 份（AI自主筛选）| 上限 {total_steps} 步 / {time_budget_min} 分钟",
+                0,
+                total_steps,
+            )
+
+            is_ziniao = platform.upper() in ZINIAO_PLATFORMS
+            if is_ziniao:
+                browser_note = "【紫鸟环境提示】该平台运行在紫鸟防关联浏览器内，切勿使用 open_incognito 打开本机普通 Chrome 查前台（IP/邮编会失真），请在当前紫鸟浏览器内新开标签页只读查看。"
+            elif prefer_incognito:
+                browser_note = "【无痕模式已勾选】找不到目标窗口需要新开浏览器时，请务必使用无痕浏览器（open_incognito；调用 open_url 也会自动以无痕窗口启动）。"
+            else:
+                browser_note = "如需新开浏览器进入后台可使用 action='open_url'；如需无偏见查看前台竞品/帮助文档，可使用 action='open_incognito' 并提供 URL。"
+
+            # ── Phase A.5: Automatically find & pull target seller browser window to foreground! ──
+            focused_title = _focus_target_window(platform)
+            if focused_title:
+                emit(f"已自动切到目标窗口：{focused_title[:28]}", 0, total_steps)
+                observations.append(f"[自动切窗] 已将浏览器窗口「{focused_title}」置顶最大化")
+
+            # ── Phase B: Autonomous Hand-Eye Decision Loop (auto-detects store_name + can query ANY doc!) ──
+            hand_eye_system = (
+                f"你是公司跨境电商资深操盘手兼【自主视觉巡检大脑】（当前平台：{platform}）。\n"
+                f"核心原则：由你自己思考并决定下一步去点哪个模块、查哪张资料表、要不要去帮助中心查规则、要不要看前台竞品，绝不机械走固定SOP！\n"
+                f"如果当前截屏不是目标卖家后台（例如看到的是我们自己的「NAS 老板中控台」网页、聊天软件、桌面或其他无关标签页），严禁把它当成卖家后台读取里面的任务！请先点击浏览器顶部对应的【{platform} 卖家后台】标签页，或返回 action='focus_window' 并指定 window_keyword（如 SHEIN / 紫鸟 / Chrome）切到正确窗口。\n"
+                f"重要：无需提前配置店铺名——请从当前卖家后台截图的左上角/右上角/店铺信息处【自动识别真实店铺名称】填入 store_name。\n"
+                f"安全铁律：绝对只读！严禁点击或输入任何保存、发布、提交、上传、删除、下架、改价、改库存区域。\n"
+                f"{browser_note}\n\n"
+                f"{principles}\n"
+                + (f"{rule_line}\n" if rule_line else "")
+                + f"\n【团队共享经验库（{platform} + 通用，请带着这些经验决定去查什么）】\n{exp_block}\n\n"
+                f"【NAS 资料库目录（所有成本表/三方仓表/规则文档，你可以随时用 action='query_doc' 自主筛选任意工作表/SKU/库龄条件）】\n{catalog_text}\n\n"
+                f"【领星海外仓异常靶点】\n{lx_brief}\n\n"
+                "每次收到一张桌面截图，请自主思考并只输出严格 JSON（注意：x、y 统一使用 0-1000 归一化比例坐标，左上角为 0,0，屏幕正中心为 500,500，右下角为 1000,1000！）：\n"
+                "{\n"
+                '  "store_name": "从截图识别到的真实店铺名称/ID（如看不到则留空）",\n'
+                '  "current_goal": "你当前正在推进的阶段性目标（例如：排查履约超时单 → 核查高曝光低转化款 → 查结算运费补贴），每步更新",\n'
+                '  "page_name": "当前页面名称",\n'
+                '  "findings": "本页提取到的关键经营数据、异常指标或规则（尽量带具体数字与SKU）",\n'
+                '  "action": "click | search_input | scroll | hotkey | open_url | focus_window | query_doc | calc_margin | open_incognito | wait_human | done",\n'
+                '  "hotkey": "hotkey时使用，仅限安全导航键：esc | ctrl+tab | ctrl+shift+tab | alt+tab | ctrl+t | pgdn | pgup | f5",\n'
+                '  "window_keyword": "focus_window时要切到前台的窗口关键词（必须从下方可见窗口列表里选真实存在的标题片段，如 SHEIN / Chrome / 紫鸟）",\n'
+                '  "x": 整数(0-1000归一化坐标),\n'
+                '  "y": 整数(0-1000归一化坐标),\n'
+                '  "text": "search_input时要输入的只读搜索词（仅限帮助中心/前台搜索/后台SKU筛选框）",\n'
+                '  "scroll_delta": -500,\n'
+                '  "doc_query": {"doc_id": 可选整数, "sheet": "可选工作表名", "keyword": "SKU或关键词(逗号分隔)", "column": "可选筛选列名", "min_val": 可选数字, "max_val": 可选数字, "sort_by": "可选排序列", "desc": true, "limit": 25},\n'
+                '  "margin_calc": {"retail_price": 数字, "landed_cost": 数字, "last_mile_shipping": 数字},\n'
+                '  "url": "open_url(打开浏览器/卖家后台或搜索引擎URL) 或 open_incognito(无痕打开前台竞品/帮助文档URL) 时要打开的URL",\n'
+                '  "target_label": "要点击的菜单/按钮文字",\n'
+                '  "reason": "你为什么决定下一步这样做（体现操盘手思考链路）"\n'
+                "}\n"
+                "遇到登录页、密码、验证码或二次验证才返回 action='wait_human'；如果当前窗口或紫鸟账号列表里没找到目标卖家后台，请像真人一样自主解决：先用 action='hotkey'（如 ctrl+tab/alt+tab 看现有标签/窗口），没有就用 action='open_url' 打开浏览器；不知道后台地址或某个网页/搜索引擎打不开时，自己换当前网络可访问的搜索引擎或入口找到官方商家后台并点进去。只有真正卡在登录/密码/验证码才弹窗喊人。需要精确算净利/补贴返回 action='calc_margin'；收集齐核心根因返回 action='done'（至少覆盖多个关键模块如订单履约、商品流量、价格/营销、财务结算中的 2-3 个，避免只看首页就草率 done）。"
+            )
+
+            demo_mode_hit = False
+            stopped_by_user = False
+            prev_frame_hash = ""
+            same_frame_streak = 0
+            last_click_xy = None
+            same_click_streak = 0
+            visited_pages: List[str] = []
+            current_goal = "先确认已在目标卖家后台并识别真实店铺名，再按异常线索逐一深挖关键模块（履约/流量/价格与营销/结算）"
+            step = 0
+            tool_streak = 0
+            reuse_last_capture = False
+            img_b64 = ""
+            scale = 1.0
+            sw = sh = cw = ch = 0
+
+            while step < total_steps or reuse_last_capture:
+                if should_stop():
+                    stopped_by_user = True
+                    emit("已收到急停指令，正在停止并保存已采集数据...", step, total_steps)
+                    break
+                if time.time() >= deadline_ts:
+                    observations.append(f"[时间上限] 已达 {time_budget_min} 分钟上限，停止翻页并汇总诊断")
+                    emit(f"已达 {time_budget_min} 分钟上限，转入大脑汇总诊断...", step, total_steps)
+                    break
+
+                if not reuse_last_capture:
+                    step += 1
+                    tool_streak = 0
+                    emit(f"截屏分析中（第 {step}/{total_steps} 步）...", step, total_steps)
+                    if before_capture:
+                        try:
+                            before_capture()
+                            time.sleep(0.06)
+                        except Exception:
+                            pass
+                    try:
+                        img_b64, scale, (sw, sh), (cw, ch) = capture_compressed_jpeg_b64()
+                    finally:
+                        if after_capture:
+                            try:
+                                after_capture()
+                            except Exception:
+                                pass
+
+                    frame_hash = hashlib.md5(img_b64[:4000].encode("ascii", errors="ignore")).hexdigest()
+                    if frame_hash == prev_frame_hash:
+                        same_frame_streak += 1
+                    else:
+                        same_frame_streak = 0
+                        prev_frame_hash = frame_hash
+                else:
+                    reuse_last_capture = False
+
+                loop_hint = ""
+                if same_frame_streak >= 2 or same_click_streak >= 2:
+                    loop_hint = "\n⚠️【系统提醒】检测到连续多帧画面无变化或重复点击同一位置，可能被弹窗遮挡或无效点击，请改换菜单、滚动或先 done。"
+                    if same_frame_streak >= 2:
+                        try:
+                            physical_agent.physical_hotkey(["esc"])
+                            time.sleep(0.5)
+                        except Exception:
+                            pass
+
+                visited_line = " → ".join(visited_pages[-20:]) if visited_pages else "（尚未访问任何页面）"
+                open_win_titles = [w["title"][:40] for w in _list_visible_windows()[:8]]
+                step_prompt = (
+                    f"第 {step}/{total_steps} 步巡检截屏（请用 0-1000 归一化比例坐标输出 x,y，正中心为 500,500）。"
+                    f"{loop_hint}\n"
+                    f"当前阶段性目标：{current_goal}\n"
+                    f"当前桌面可见窗口（如果列表和紫鸟里都没看到 {platform} 后台，请自己用 hotkey 切标签或用 open_url 打开新浏览器进入后台，只有遇到登录/验证码才 wait_human）：{', '.join(open_win_titles) or '未知'}\n"
+                    f"已访问页面轨迹（避免重复回头）：{visited_line}\n"
+                    f"此前已采集笔记：\n" + ("\n".join(observations[-10:]) if observations else "（刚开始巡检）")
+                )
+                r = client.post(
+                    f"{base}/api/llm/chat",
+                    headers=headers,
+                    json={
+                        "operator": operator,
+                        "platform": platform,
+                        "model_db_id": chat_model_id,
+                        "model_type": "chat" if chat_model_id else "vision_fast",
+                        "messages": [{"role": "user", "content": step_prompt}],
+                        "image_b64": img_b64,
+                        "custom_system_prompt": hand_eye_system,
+                        "distill_feedback": False,
+                    },
+                )
+                if r.status_code == 403:
+                    scan_status = "failed"
+                    final_summary = "终端接入码校验失败"
+                    _finish_scan(client)
+                    return {"ok": False, "auth_error": True, "reply": "终端接入码不正确或未填写，请向老板获取。"}
+
+                res = r.json()
+                if res.get("demo_mode"):
+                    demo_mode_hit = True
+                    steps_log.append({
+                        "n": step, "page": "自检", "action": "demo_mode",
+                        "target": "", "reason": "NAS 尚未填入大模型 API Key",
+                        "findings": f"经验 {exp_cnt} 条 / 价格单 {'已加载' if ps_info.get('loaded') else '未上传'}",
+                        "ts": datetime.now().strftime("%H:%M:%S"),
+                    })
+                    break
+                if not res.get("ok"):
+                    scan_status = "failed"
+                    final_summary = f"第 {step} 步模型调用失败：{res.get('reply')}"
+                    _finish_scan(client)
+                    return {"ok": False, "reply": final_summary, "scan_id": scan_id}
+
+                parsed = _extract_json_block(res.get("reply", ""))
+                if not parsed:
+                    observations.append(f"[Step {step}] {res.get('reply', '')[:400]}")
+                    steps_log.append({
+                        "n": step, "page": f"Step {step}", "action": "parse_end",
+                        "target": "", "reason": "模型未返回 JSON，结束采集转入总结",
+                        "findings": res.get("reply", "")[:240],
+                        "ts": datetime.now().strftime("%H:%M:%S"),
+                    })
+                    break
+
+                page_name = parsed.get("page_name") or f"Step {step}"
+                findings = parsed.get("findings") or ""
+                action = (parsed.get("action") or "done").lower()
+                reason = parsed.get("reason") or ""
+                target_label = parsed.get("target_label") or ""
+                seen_store = (parsed.get("store_name") or "").strip()
+                if seen_store and (not detected_store or detected_store == "待自动识别"):
+                    detected_store = seen_store
+                    emit(f"已自动识别店铺：{detected_store}", step, total_steps)
+                next_goal = (parsed.get("current_goal") or "").strip()
+                if next_goal:
+                    current_goal = next_goal[:140]
+
+                if findings:
+                    observations.append(f"[{page_name}] {findings}")
+                if page_name and (not visited_pages or visited_pages[-1] != page_name) and page_name not in visited_pages:
+                    visited_pages.append(page_name)
+
+                log_entry = {
+                    "n": step, "page": page_name, "action": action,
+                    "target": target_label or (parsed.get("url") or parsed.get("text") or ""),
+                    "reason": reason, "findings": findings[:240],
+                    "ts": datetime.now().strftime("%H:%M:%S"),
+                }
+
+                # Upload keyframe thumbnail for Boss Console scan replay (every action frame, capped at 15)
+                if scan_id and len(steps_log) < 15 and action in ("click", "search_input", "done", "wait_human", "open_incognito"):
+                    try:
+                        fr = client.post(
+                            f"{base}/api/scans/{scan_id}/frame",
+                            headers=headers,
+                            json={"step": step, "image_b64": img_b64},
+                            timeout=8.0,
+                        )
+                        if fr.status_code == 200 and fr.json().get("url"):
+                            log_entry["thumb_url"] = fr.json()["url"]
+                    except Exception:
+                        pass
+
+                if action == "done":
+                    steps_log.append(log_entry)
+                    emit(f"信息采集完成（共 {step} 步），正在提交大脑做总经理级全局诊断...", step, total_steps)
+                    break
+
+                elif action == "wait_human":
+                    steps_log.append(log_entry)
+                    emit(f"需要运营配合：{reason}", step, total_steps)
+                    h_res = physical_agent.wait_human_confirm(f"【{platform} 巡检需要配合】{reason or '请完成登录或验证码后点击下方按钮继续'}")
+                    if h_res != "USER_CONFIRMED":
+                        stopped_by_user = True
+                        emit("运营选择暂缓，已停止巡检并保存进度", step, total_steps)
+                        break
+                    time.sleep(0.8)
+
+                elif action == "click":
+                    if _is_forbidden_write(reason, target_label):
+                        log_entry["action"] = "blocked_write"
+                        steps_log.append(log_entry)
+                        observations.append(f"[安全拦截] 已拒绝只读红线外点击：{target_label} ({reason})")
+                        emit(f"🛡️ 已拦截非只读操作：{target_label}", step, total_steps)
+                        continue
+                    rx = int(round(float(parsed.get("x", 0)) / 1000.0 * sw))
+                    ry = int(round(float(parsed.get("y", 0)) / 1000.0 * sh))
+                    if 0 < rx < sw and 0 < ry < sh:
+                        if last_click_xy and abs(last_click_xy[0] - rx) < 18 and abs(last_click_xy[1] - ry) < 18:
+                            same_click_streak += 1
+                        else:
+                            same_click_streak = 0
+                            last_click_xy = (rx, ry)
+                        if should_stop():
+                            stopped_by_user = True
+                            break
+                        physical_agent.check_failsafe()
+                        steps_log.append(log_entry)
+                        emit(f"点击：{target_label or page_name}", step, total_steps)
+                        physical_agent.physical_click(rx, ry)
+                        _wait_for_screen_settle(min_wait=0.35, max_wait=3.2, stop_check=should_stop)
+                    else:
+                        log_entry["action"] = "skip_oob"
+                        steps_log.append(log_entry)
+
+                elif action == "search_input":
+                    search_txt = (parsed.get("text") or "").strip()
+                    if not search_txt or not _is_safe_search_input(reason, target_label):
+                        log_entry["action"] = "blocked_write"
+                        steps_log.append(log_entry)
+                        observations.append(f"[安全拦截] 已拒绝非搜索框输入：{target_label} -> {search_txt}")
+                        emit(f"🛡️ 已拦截非搜索框输入：{target_label}", step, total_steps)
+                        continue
+                    rx = int(round(float(parsed.get("x", 0)) / 1000.0 * sw))
+                    ry = int(round(float(parsed.get("y", 0)) / 1000.0 * sh))
+                    if 0 < rx < sw and 0 < ry < sh:
+                        if should_stop():
+                            stopped_by_user = True
+                            break
+                        physical_agent.check_failsafe()
+                        steps_log.append(log_entry)
+                        emit(f"只读搜索：{search_txt[:24]}", step, total_steps)
+                        physical_agent.physical_click(rx, ry)
+                        time.sleep(0.2)
+                        physical_agent.physical_hotkey(["ctrl", "a"])
+                        time.sleep(0.1)
+                        physical_agent.physical_paste(search_txt, press_enter=True)
+                        _wait_for_screen_settle(min_wait=0.45, max_wait=3.5, stop_check=should_stop)
+
+                elif action == "calc_margin":
+                    mc = parsed.get("margin_calc") or {}
+                    steps_log.append(log_entry)
+                    try:
+                        mr = client.post(
+                            f"{base}/api/inspection/margin",
+                            headers=headers,
+                            json={
+                                "platform": platform,
+                                "retail_price": float(mc.get("retail_price", 0)),
+                                "landed_cost": float(mc.get("landed_cost", 0)),
+                                "last_mile_shipping": float(mc.get("last_mile_shipping", 0)),
+                            },
+                            timeout=10.0,
+                        ).json()
+                        observations.append(f"[确定性利润核算] {json.dumps(mr, ensure_ascii=False)}")
+                        emit(f"利润核算：售价{mr.get('retail_price')} → 净利{mr.get('net_profit')} ({mr.get('margin_pct')}%)", step, total_steps)
+                    except Exception as me:
+                        observations.append(f"[利润核算异常] {me}")
+                    # Tool action doesn't change the screen — reuse cached frame without burning a visual step!
+                    tool_streak += 1
+                    if tool_streak <= 4:
+                        reuse_last_capture = True
+
+                elif action == "scroll":
+                    if should_stop():
+                        stopped_by_user = True
+                        break
+                    physical_agent.check_failsafe()
+                    delta = int(parsed.get("scroll_delta") or -500)
+                    steps_log.append(log_entry)
+                    emit(f"浏览页面：{page_name}", step, total_steps)
+                    physical_agent.physical_scroll("down" if delta < 0 else "up", notches=max(1, abs(delta) // 100))
+                    _wait_for_screen_settle(min_wait=0.25, max_wait=1.8, stop_check=should_stop)
+
+                elif action == "hotkey":
+                    hk_raw = (parsed.get("hotkey") or parsed.get("text") or "").strip().lower().replace(" ", "")
+                    if hk_raw in SAFE_HOTKEYS:
+                        if should_stop():
+                            stopped_by_user = True
+                            break
+                        physical_agent.check_failsafe()
+                        keys = [k.strip() for k in hk_raw.split("+") if k.strip()]
+                        steps_log.append(log_entry)
+                        emit(f"快捷键：{hk_raw}", step, total_steps)
+                        physical_agent.physical_hotkey(keys)
+                        _wait_for_screen_settle(min_wait=0.35, max_wait=2.2, stop_check=should_stop)
+                    else:
+                        log_entry["action"] = "blocked_hotkey"
+                        steps_log.append(log_entry)
+                        observations.append(f"[安全拦截] 非导航快捷键已跳过：{hk_raw}")
+
+                elif action == "open_url":
+                    url = (parsed.get("url") or "").strip()
+                    if url:
+                        steps_log.append(log_entry)
+                        if prefer_incognito and not is_ziniao:
+                            emit(f"打开无痕浏览器：{url[:45]}", step, total_steps)
+                            _open_incognito_url(url)
+                        else:
+                            emit(f"打开浏览器：{url[:45]}", step, total_steps)
+                            _open_url_normal(url)
+                        _wait_for_screen_settle(min_wait=1.0, max_wait=4.8, stop_check=should_stop)
+
+                elif action == "focus_window":
+                    kw = (parsed.get("window_keyword") or parsed.get("target_label") or platform).strip()
+                    steps_log.append(log_entry)
+                    hit_title = _focus_target_window(platform, kw)
+                    if hit_title:
+                        observations.append(f"[智能切窗] 已切换到「{hit_title}」")
+                        emit(f"切换窗口：{hit_title[:28]}", step, total_steps)
+                    else:
+                        observations.append(f"[智能切窗] 未找到匹配「{kw}」的窗口，请检查是否已打开浏览器或改用 wait_human")
+                        emit(f"未找到窗口：{kw}", step, total_steps)
+
+                elif action == "open_incognito":
+                    if is_ziniao:
+                        steps_log.append(log_entry)
+                        observations.append("[环境提示] 紫鸟平台已跳过本机普通 Chrome 无痕窗口，请在紫鸟当前环境内新开标签页查看。")
+                        emit("紫鸟平台跳过本机 Chrome 无痕", step, total_steps)
+                        continue
+                    url = (parsed.get("url") or "").strip()
+                    if url:
+                        steps_log.append(log_entry)
+                        emit(f"开启无痕浏览器查验：{url[:45]}", step, total_steps)
+                        _open_incognito_url(url)
+                        _wait_for_screen_settle(min_wait=1.2, max_wait=5.0, stop_check=should_stop)
+
+                elif action == "query_doc":
+                    dq = parsed.get("doc_query") or {}
+                    dq["platform"] = platform
+                    steps_log.append(log_entry)
+                    emit(f"检索资料库：{dq.get('keyword') or dq.get('sheet') or dq.get('column') or '全表'}", step, total_steps)
+                    try:
+                        qr = client.post(f"{base}/api/docs/query", headers=headers, json=dq, timeout=15.0).json()
+                        hits = qr.get("results") or []
+                        if hits:
+                            queried_docs_results.extend(hits)
+                            snippet = json.dumps(hits, ensure_ascii=False)[:1800]
+                            observations.append(f"[资料库查询:{dq.get('keyword') or dq.get('sheet') or ''}] {snippet}")
+                        else:
+                            observations.append(f"[资料库查询] 未命中条件 {dq}")
+                    except Exception as qe:
+                        observations.append(f"[资料库查询异常] {qe}")
+                    # Tool action doesn't change the screen — reuse cached frame without burning a visual step!
+                    tool_streak += 1
+                    if tool_streak <= 4:
+                        reuse_last_capture = True
+
+            if stopped_by_user:
+                scan_status = "stopped"
+                final_summary = f"运营手动中止（已采集 {len(steps_log)} 步）。"
+                _finish_scan(client)
+                return {
+                    "ok": True,
+                    "stopped": True,
+                    "scan_id": scan_id,
+                    "reply": f"⏹ 巡检已中止（共执行 {len(steps_log)} 步），过程记录已存档至老板端「巡检日报」。",
+                }
+
+            if demo_mode_hit:
+                scan_status = "completed"
+                final_summary = (
+                    f"演示模式上下文自检完成：经验 {exp_cnt} 条 | 资料库 {len(resource_docs)} 份（已建全工作表动态检索目录）| "
+                    f"上限 {total_steps} 步 / {time_budget_min} 分钟 | "
+                    f"价格单 {'已加载 ' + str(ps_info.get('filename')) + ' (' + str(ps_info.get('sku_count', 0)) + ' 行/' + str(len(ps_info.get('sheets') or [])) + '表)' if ps_info.get('loaded') else '未上传'} | "
+                    f"领星 3PL {lx_info.get('total_skus', 0)} SKU（尚未在 NAS 填入 API Key）。"
+                )
+                _finish_scan(client)
+                return {
+                    "ok": True,
+                    "demo_mode": True,
+                    "scan_id": scan_id,
+                    "reply": (
+                        f"✅ 已完成 {platform} 巡检上下文自检（当前为演示模式，尚未在 NAS 填入大模型 API Key）：\n"
+                        f"• 共享经验库：已加载 {exp_cnt} 条 {platform}/通用 规则\n"
+                        f"• 资料库目录：{len(resource_docs)} 份文件（支持多工作表 AI 自主筛选查询）\n"
+                        f"• 月度价格单：{'已加载 ' + str(ps_info.get('filename')) + ' (共 ' + str(ps_info.get('sku_count', 0)) + ' 行 / ' + str(len(ps_info.get('sheets') or [])) + ' 个工作表)' if ps_info.get('loaded') else '尚未上传'}\n"
+                        f"• 巡检上限：{total_steps} 步 / {time_budget_min} 分钟 ｜ 店铺名将在真机巡检时自动从后台识别\n"
+                        f"• 巡检存档：已写入老板端「巡检日报」#{scan_id or '-'}\n\n"
+                        f"👉 老板在 NAS 中控台 →「模型网关与充值」填入 API Key 后，点「▶ 巡检」即刻启动！"
+                    ),
+                }
+
+            # ── Phase C: Pro Brain GM-Level Strategic Synthesis ──
+            if should_stop():
+                scan_status = "stopped"
+                final_summary = "采集后被手动中止。"
+                _finish_scan(client)
+                return {"ok": True, "stopped": True, "scan_id": scan_id, "reply": "⏹ 巡检已中止，采集笔记已存档。"}
+
+            # Safety net: auto-query any SKU-like codes spotted during browsing across ALL cost/3PL sheets
+            auto_sku_hits = _auto_lookup_mentioned_skus(client, base, headers, platform, "\n".join(observations))
+            final_store_label = detected_store or "未识别店铺"
+
+            emit(f"正在调用大脑诊断「{final_store_label}」并生成任务...", total_steps, total_steps)
+            brain_prompt = (
+                f"你现在是公司跨境电商总经理 + 资深操盘手大脑。请基于以下刚刚实时采集的【{platform} / {final_store_label}】巡检实况、"
+                f"NAS 资料库查询结果（全表动态检索）、平台经济规则、领星海外仓真实库存/库龄与团队共享经验库，做【有大局观的根因诊断】，并输出严格 JSON：\n\n"
+                f"【本次页面采集实况】\n" + ("\n".join(observations) or "（无新采集数据）") + "\n\n"
+                + (f"{rule_line}\n\n" if rule_line else "")
+                + f"【资料库目录（全工作表）】\n{catalog_text}\n\n"
+                + f"【动态检索命中的成本/库龄/规则数据】\n{json.dumps({'ai_queried': queried_docs_results[-10:], 'auto_sku_matches': auto_sku_hits, 'lingxing_3pl': lx_info, 'existing_open_tasks': ctx.get('open_tasks', [])[:10]}, ensure_ascii=False)[:14000]}\n\n"
+                "严格输出 JSON 格式（不要输出多余解释）：\n"
+                "{\n"
+                '  "store_name": "如从实况识别出更准确的店铺名则填入，否则留空",\n'
+                '  "executive_summary": "3-5句总经理级核心战略诊断与大局破局思路",\n'
+                '  "today_tasks": [\n'
+                "    {\n"
+                '      "priority": "P0|P1|P2",\n'
+                '      "title": "具体可执行的今日任务标题（不要与已有未完成任务重复）",\n'
+                '      "mechanism": "具体落地手段（含精准定价工具/折扣路径/成品标题文案，不可只给泛泛思路）",\n'
+                '      "rule_redline": "平台规则红线（如30天最低价/严禁虚标/运费补贴卡位等）",\n'
+                '      "exec_window": "具体执行时间窗口",\n'
+                '      "backend_path": "后台操作路径",\n'
+                '      "acceptance": "验收标准",\n'
+                '      "image_prompt": "如需更换高点击主图，写英文Nano Banana生图Prompt，否则留空字符串",\n'
+                '      "csv_deliverable": null 或 {"filename": "改价批量表.csv", "headers": ["SKU","现价","建议价"], "rows": [["SKU1","35","29.99"]]}\n'
+                "    }\n"
+                "  ],\n"
+                '  "future_reminders": [\n'
+                "    {\n"
+                '      "title": "未来某天才能报的活动/复盘提醒（切勿混入今日任务）",\n'
+                '      "detail": "到期执行细节",\n'
+                '      "remind_at": "YYYY-MM-DD HH:MM"\n'
+                "    }\n"
+                "  ]\n"
+                "}"
+            )
+            br = client.post(
+                f"{base}/api/llm/chat",
+                headers=headers,
+                json={
+                    "operator": operator,
+                    "platform": platform,
+                    "model_db_id": chat_model_id,
+                    "model_type": "chat",
+                    "messages": [{"role": "user", "content": brain_prompt}],
+                    "distill_feedback": False,
+                },
+            )
+            bres = br.json()
+            plan = _extract_json_block(bres.get("reply", "")) or {}
+            if (plan.get("store_name") or "").strip():
+                detected_store = plan["store_name"].strip()
+            today_tasks = plan.get("today_tasks") or []
+            future_reminders = plan.get("future_reminders") or []
+            summary = plan.get("executive_summary") or bres.get("reply", "巡检完成。")
+
+            # ── Optional Last-Mile Deliverables: Nano Banana Main Images + Ready-to-Upload CSVs ──
+            img_count = 0
+            csv_count = 0
+            for t in today_tasks:
+                if should_stop():
+                    break
+                ip = (t.get("image_prompt") or "").strip()
+                if ip and img_count < 2:  # cap at 2 auto-images per scan to control cost
+                    emit(f"正在生成成品主图：{t.get('title', '')[:20]}...", total_steps, total_steps)
+                    ir = client.post(
+                        f"{base}/api/llm/image",
+                        headers=headers,
+                        json={"operator": operator, "prompt": ip},
+                    ).json()
+                    if ir.get("ok") and (ir.get("url") or ir.get("file_path")):
+                        t.setdefault("attachments", []).append(ir.get("url") or ir.get("file_path"))
+                        img_count += 1
+                cd = t.get("csv_deliverable")
+                if isinstance(cd, dict) and cd.get("rows"):
+                    try:
+                        cr = client.post(
+                            f"{base}/api/deliverables/csv",
+                            headers=headers,
+                            json={
+                                "filename": cd.get("filename") or "upload_draft.csv",
+                                "headers": cd.get("headers") or [],
+                                "rows": cd.get("rows") or [],
+                            },
+                            timeout=10.0,
+                        ).json()
+                        if cr.get("ok") and cr.get("url"):
+                            t.setdefault("attachments", []).append(cr["url"])
+                            csv_count += 1
+                    except Exception:
+                        pass
+
+            # ── Phase D: Atomic Commit to NAS ──
+            commit_res = client.post(
+                f"{base}/api/inspection/commit",
+                headers=headers,
+                json={
+                    "operator": operator,
+                    "platform": platform,
+                    "store_name": detected_store or "未识别店铺",
+                    "tasks": today_tasks,
+                    "reminders": future_reminders,
+                },
+            ).json()
+
+            added_t = commit_res.get("added_tasks", 0)
+            added_r = commit_res.get("added_reminders", 0)
+            scan_status = "completed"
+            final_summary = summary
+            _finish_scan(client)
+
+            final_msg = (
+                f"🏁 【{platform} · {detected_store or '未识别店铺'} 巡检完成】（报告 #{scan_id or '-'}）\n"
+                f"{summary}\n\n"
+                f"📌 已同步至 NAS 老板端与左侧任务栏：新增今日任务 {added_t} 条、定时提醒 {added_r} 条"
+                + (f"、Nano Banana 成品主图 {img_count} 张" if img_count else "")
+                + (f"、可上传 CSV 表 {csv_count} 份" if csv_count else "")
+                + "。\n请点击上方 ☑ 逐条验收（Accept / Decline）。"
+            )
+            return {
+                "ok": True,
+                "scan_id": scan_id,
+                "reply": final_msg,
+                "added_tasks": added_t,
+                "added_reminders": added_r,
+            }
+
+    except physical_agent.FailsafeAbort as e:
+        scan_status = "stopped"
+        final_summary = f"鼠标移至左上角触发急停：{e}"
+        try:
+            with httpx.Client(timeout=10.0, trust_env=False) as c2:
+                _finish_scan(c2)
+        except Exception:
+            pass
+        return {"ok": True, "stopped": True, "scan_id": scan_id, "reply": f"⏹ 急停已触发（{e}），已采集 {len(steps_log)} 步已存档。"}
+    except Exception as e:
+        scan_status = "failed"
+        final_summary = f"巡检异常：{e}"
+        try:
+            with httpx.Client(timeout=10.0, trust_env=False) as c2:
+                _finish_scan(c2)
+        except Exception:
+            pass
+        return {"ok": False, "scan_id": scan_id, "reply": f"巡检过程异常：{e}"}

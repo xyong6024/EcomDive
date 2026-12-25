@@ -1,0 +1,11 @@
+services:
+  ops-nas-hub:
+    build: .
+    container_name: ops-nas-hub
+    restart: unless-stopped
+    ports:
+      - "8088:8088"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai

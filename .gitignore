@@ -1,0 +1,48 @@
+# === Secrets, Databases & Runtime Data (NEVER commit!) ===
+app/nas_server/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.key
+*.pem
+
+# === Client local config, history & logs ===
+app/ops_client/config.json
+app/ops_client/chat_history.json
+app/ops_client/client_debug.log
+app/ops_client/_qt/
+
+# === Legacy / local scratch & browser profiles ===
+chrome_profiles/
+data/
+runs/
+1y=
+analyze_v2.py
+audit_probe.py
+download_invoice_details.py
+launch_cdiscount_chrome.bat
+ro_browser.py
+
+# === Spreadsheets / generated media outside static ===
+*.xlsx
+*.xls
+*.csv
+
+# === Python / Build / OS ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+dist/
+build/
+*.spec
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

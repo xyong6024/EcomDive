@@ -1,0 +1,3236 @@
+"""
+StoreCopilot Single-Window True-Alpha Sci-Fi HUD (PyQt6).
+- 100% SAME Windows DWM per-pixel alpha compositing as orb_thread.py (WA_TranslucentBackground)!
+  ZERO WebView2, ZERO SetWindowRgn, ZERO dual-window backdrop sync, ZERO flicker, ZERO white/black patch!
+- Fixed pre-allocated canvas: OS window NEVER resizes during open/close/tab-switch!
+- Elastic "甩鼻涕" spring whip animations (QVariantAnimation + OutBack/InBack) launching straight
+  out of the clicked ☑ Tasks or 💬 Chat icon and sucking right back in!
+- Seamless single-QPainterPath glowing cyan neon rounded panels + breathing edge aura + soft drop shadow
+  + integrated anti-aliased glowing pointer tail ("小尾巴").
+- Keeps orb_thread.py (LOCKED glowing Orb), inspector_engine.py, physical_agent.py & NAS API 100% intact!
+"""
+
+import base64
+import ctypes
+import faulthandler
+import io
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+_LOCAL_QT = Path(__file__).parent / "_qt"
+if _LOCAL_QT.exists() and str(_LOCAL_QT) not in sys.path:
+    sys.path.insert(0, str(_LOCAL_QT))
+
+import httpx
+from PIL import Image, ImageDraw, ImageFilter
+from PyQt6.QtCore import (
+    QBuffer,
+    QDateTime,
+    QEasingCurve,
+    QIODevice,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QIcon,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDateTimeEdit,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSystemTrayIcon,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from inspector_engine import run_quick_scan
+from orb_thread import TransparentOrbThread, render_orb_rgba
+
+if getattr(sys, "frozen", False):
+    BUNDLE_DIR = Path(sys._MEIPASS)
+    APP_DIR = Path(sys.executable).parent
+else:
+    BUNDLE_DIR = Path(__file__).parent
+    APP_DIR = Path(__file__).parent
+
+CONFIG_PATH = APP_DIR / "config.json"
+CHAT_HISTORY_PATH = APP_DIR / "chat_history.json"
+DOWNLOADS_DIR = APP_DIR / "downloads"
+_TEMPLATE_PATH = BUNDLE_DIR / "config.template.json"
+if not CONFIG_PATH.exists():
+    if _TEMPLATE_PATH.exists():
+        CONFIG_PATH.write_text(_TEMPLATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    elif (BUNDLE_DIR / "config.json").exists():
+        CONFIG_PATH.write_text((BUNDLE_DIR / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+DEFAULT_PLATFORMS = ["SHEIN", "Temu", "Amazon", "Walmart", "Cdiscount", "eBay", "TikTok", "AliExpress", "Wayfair", "Shopify"]
+
+# Logical geometry (Qt6 handles Windows DPI scaling automatically — razor-sharp at 100/125/150/200%!)
+PAD = 22
+BAR_W = 860
+BAR_H = 58
+STRIP_H = 30
+GAP_H = 14
+DRAWER_W = 700
+DRAWER_H_NORMAL = 330
+DRAWER_H_TALL = 468
+RADIUS = 12
+TAIL_HALF_W = 10
+TAIL_H = 9
+
+WIN_W = BAR_W + PAD * 2
+WIN_H = PAD + DRAWER_H_TALL + GAP_H + STRIP_H + BAR_H + PAD  # fixed! NEVER resizes!
+BAR_Y = WIN_H - PAD - BAR_H
+STRIP_Y = BAR_Y - STRIP_H
+
+
+def load_config():
+    if CONFIG_PATH.exists():
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    else:
+        cfg = {
+            "nas_url": "http://192.168.1.100:8088",
+            "access_code": "",
+            "operator": "",
+            "platform": "SHEIN",
+            "configured": False,
+        }
+    changed = False
+    if not cfg.get("device_id"):
+        cfg["device_id"] = uuid.uuid4().hex[:12]
+        changed = True
+    if not cfg.get("hostname"):
+        cfg["hostname"] = socket.gethostname()
+        changed = True
+    if not cfg.get("cached_platforms"):
+        cfg["cached_platforms"] = list(DEFAULT_PLATFORMS)
+        changed = True
+    if "configured" not in cfg:
+        cfg["configured"] = bool((cfg.get("operator") or "").strip())
+        changed = True
+    if not cfg.get("stop_hotkey"):
+        cfg["stop_hotkey"] = "Ctrl+Alt+S"
+        changed = True
+    if "prefer_incognito" not in cfg:
+        cfg["prefer_incognito"] = False
+        changed = True
+    if changed:
+        save_config(cfg)
+    return cfg
+
+
+# ── Pure Win32 Global Emergency-Stop Hotkey (zero extra deps, works even when browser has focus) ──
+_MOD_ALT, _MOD_CTRL, _MOD_SHIFT, _MOD_WIN, _MOD_NOREPEAT = 0x0001, 0x0002, 0x0004, 0x0008, 0x4000
+_VK_SPECIAL = {
+    "ESC": 0x1B, "ESCAPE": 0x1B, "PAUSE": 0x13, "SPACE": 0x20,
+    "HOME": 0x24, "END": 0x23, "INSERT": 0x2D, "DELETE": 0x2E, "DEL": 0x2E,
+}
+for _fi in range(1, 13):
+    _VK_SPECIAL[f"F{_fi}"] = 0x6F + _fi
+
+
+def parse_hotkey_spec(spec: str):
+    """Parse 'Ctrl+Alt+S' / 'F8' / 'Ctrl+Shift+Q' into (modifiers, vk_code) or None."""
+    parts = [p.strip().upper() for p in (spec or "").replace(" ", "").split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0
+    key_tok = ""
+    for p in parts:
+        if p in ("CTRL", "CONTROL"):
+            mods |= _MOD_CTRL
+        elif p == "ALT":
+            mods |= _MOD_ALT
+        elif p == "SHIFT":
+            mods |= _MOD_SHIFT
+        elif p in ("WIN", "META", "SUPER"):
+            mods |= _MOD_WIN
+        else:
+            key_tok = p
+    if not key_tok:
+        return None
+    if key_tok in _VK_SPECIAL:
+        vk = _VK_SPECIAL[key_tok]
+    elif len(key_tok) == 1 and ("A" <= key_tok <= "Z" or "0" <= key_tok <= "9"):
+        vk = ord(key_tok)
+    else:
+        return None
+    # Single F-keys / Pause / Esc are fine without modifiers; letters/digits need at least one modifier
+    if not mods and len(key_tok) == 1:
+        return None
+    return (mods | _MOD_NOREPEAT, vk)
+
+
+class GlobalHotkeyThread:
+    """Runs a tiny Win32 message loop for RegisterHotKey(WM_HOTKEY=0x0312)."""
+
+    def __init__(self, on_fire):
+        self._on_fire = on_fire
+        self._tid = 0
+        self._thread = None
+        self._spec = ""
+        self._registered = False
+
+    def start(self, spec: str) -> bool:
+        self.stop()
+        parsed = parse_hotkey_spec(spec)
+        if not parsed:
+            return False
+        mods, vk = parsed
+        ready = threading.Event()
+        ok_box = [False]
+
+        def _loop():
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self._tid = int(k32.GetCurrentThreadId())
+            ok = bool(u32.RegisterHotKey(None, 1, mods, vk))
+            ok_box[0] = ok
+            self._registered = ok
+            ready.set()
+            if not ok:
+                return
+            msg = wintypes.MSG()
+            try:
+                while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == 0x0312 and msg.wParam == 1:  # WM_HOTKEY
+                        try:
+                            self._on_fire()
+                        except Exception:
+                            pass
+            finally:
+                u32.UnregisterHotKey(None, 1)
+                self._registered = False
+
+        self._spec = spec
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+        ready.wait(timeout=1.5)
+        return ok_box[0]
+
+    def stop(self):
+        if self._tid:
+            try:
+                import ctypes
+                ctypes.WinDLL("user32", use_last_error=True).PostThreadMessageW(self._tid, 0x0012, 0, 0)  # WM_QUIT
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._tid = 0
+        self._thread = None
+        self._registered = False
+
+
+def save_config(cfg: dict):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _pil_to_qpixmap(img: Image.Image) -> QPixmap:
+    data = img.tobytes("raw", "RGBA")
+    qi = QImage(data, img.width, img.height, img.width * 4, QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(qi.copy())
+
+
+def _render_panel_layers(w: int, h: int, pad: int, tail_cx: int = 0, dpr: float = 1.5):
+    """Render two cached HiDPI QPixmaps for ONE panel (with optional seamless pointer tail!):
+    1) base_pm: soft drop shadow + deep slate glass fill + crisp 1px cyan rim (static, razor-sharp)
+    2) aura_pm: glowing cyan outer aura + top/bottom neon sheen (modulated by breathing sine wave!)
+    """
+    S = max(1.0, min(2.0, dpr))
+    pw = int(round((w + pad * 2) * S))
+    ph = int(round((h + pad * 2) * S))
+    rad = int(round(RADIUS * S))
+    px = int(round(pad * S))
+    py = int(round(pad * S))
+    rw = int(round(w * S))
+    rh = int(round(h * S))
+
+    def _draw_silhouette(draw: ImageDraw.ImageDraw, dx=0, dy=0, expand=0, fill=None, outline=None, width=1):
+        x1, y1 = px + dx - expand, py + dy - expand
+        x2, y2 = px + rw + dx + expand, py + rh + dy + expand
+        draw.rounded_rectangle([x1, y1, x2, y2], radius=rad + expand, fill=fill, outline=outline, width=width)
+        if tail_cx > 0:
+            tw = int(round(TAIL_HALF_W * S))
+            th = int(round(TAIL_H * S))
+            cx = max(px + rad + tw + 4, min(px + rw - rad - tw - 4, px + int(round(tail_cx * S))))
+            pts = [(cx - tw - expand, y2 - 1), (cx + tw + expand, y2 - 1), (cx, y2 + th + expand)]
+            draw.polygon(pts, fill=fill, outline=outline)
+
+    # ── Layer 1: Soft drop shadow (1/2-res Gaussian blur for silky speed) ──
+    sh_lo = Image.new("RGBA", (max(1, pw // 2), max(1, ph // 2)), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh_lo)
+    dy_s = int(round(4 * S * 0.5))
+    sd.rounded_rectangle(
+        [px // 2, py // 2 + dy_s, (px + rw) // 2, (py + rh) // 2 + dy_s + 1],
+        radius=max(2, rad // 2), fill=(0, 6, 14, 130),
+    )
+    if tail_cx > 0:
+        tw = int(round(TAIL_HALF_W * S * 0.5))
+        th = int(round(TAIL_H * S * 0.5))
+        cx = max(px // 2 + rad // 2 + tw, min((px + rw) // 2 - rad // 2 - tw, (px + int(round(tail_cx * S))) // 2))
+        y2 = (py + rh) // 2 + dy_s
+        sd.polygon([(cx - tw, y2 - 1), (cx + tw, y2 - 1), (cx, y2 + th)], fill=(0, 6, 14, 110))
+    shadow = sh_lo.filter(ImageFilter.GaussianBlur(radius=max(2, round(6.5 * S * 0.5, 1)))).resize((pw, ph), Image.Resampling.BILINEAR)
+
+    # ── Layer 2: Slate glass fill + seamless border (single polygon union = 0px tail seam!) ──
+    # Outer cyan rim first
+    base = shadow.copy()
+    fill_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(fill_layer)
+    _draw_silhouette(fd, fill=(68, 210, 238, 175), expand=1)
+    # Build vertical dark slate-navy gradient inside panel silhouette
+    mask = Image.new("L", (pw, ph), 0)
+    md = ImageDraw.Draw(mask)
+    _draw_silhouette(md, fill=255, expand=0)
+    grad = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grad)
+    top_c = (29, 41, 53, 246)
+    bot_c = (18, 27, 36, 248)
+    for yy in range(py, min(ph, py + rh + int(round((TAIL_H + 2) * S)))):
+        t = max(0.0, min(1.0, (yy - py) / max(1, rh)))
+        c = (
+            int(top_c[0] + (bot_c[0] - top_c[0]) * t),
+            int(top_c[1] + (bot_c[1] - top_c[1]) * t),
+            int(top_c[2] + (bot_c[2] - top_c[2]) * t),
+            int(top_c[3] + (bot_c[3] - top_c[3]) * t),
+        )
+        gd.line([(px - 2, yy), (px + rw + 2, yy)], fill=c)
+    fill_layer.paste(grad, (0, 0), mask)
+    base = Image.alpha_composite(base, fill_layer)
+
+    # Subtle inner glass top specular line
+    sp = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    spd = ImageDraw.Draw(sp)
+    ex = int(round(16 * S))
+    spd.line([(px + ex, py + 1), (px + rw - ex, py + 1)], fill=(165, 240, 255, 135), width=max(1, int(round(1.0 * S))))
+    base = Image.alpha_composite(base, sp)
+
+    # ── Layer 3: Breathing cyan-teal outer aura (composited at oscillating opacity!) ──
+    au_lo = Image.new("RGBA", (max(1, pw // 2), max(1, ph // 2)), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(au_lo)
+    ad.rounded_rectangle(
+        [px // 2 - 1, py // 2 - 1, (px + rw) // 2 + 1, (py + rh) // 2 + 1],
+        radius=max(2, rad // 2 + 1), outline=(56, 214, 246, 175), width=max(1, int(round(2.5 * S * 0.5))),
+    )
+    ex_lo = int(round(18 * S * 0.5))
+    ad.line([(px // 2 + ex_lo, py // 2), ((px + rw) // 2 - ex_lo, py // 2)], fill=(132, 238, 255, 225), width=max(1, int(round(2.4 * S * 0.5))))
+    ad.line([(px // 2 + ex_lo, (py + rh) // 2), ((px + rw) // 2 - ex_lo, (py + rh) // 2)], fill=(56, 208, 242, 180), width=max(1, int(round(2.2 * S * 0.5))))
+    if tail_cx > 0:
+        tw = int(round(TAIL_HALF_W * S * 0.5))
+        th = int(round(TAIL_H * S * 0.5))
+        cx = max(px // 2 + rad // 2 + tw, min((px + rw) // 2 - rad // 2 - tw, (px + int(round(tail_cx * S))) // 2))
+        y2 = (py + rh) // 2
+        ad.line([(cx - tw, y2), (cx, y2 + th), (cx + tw, y2)], fill=(72, 224, 250, 215), width=max(1, int(round(2.2 * S * 0.5))))
+    aura = au_lo.filter(ImageFilter.GaussianBlur(radius=max(2, round(5.5 * S * 0.5, 1)))).resize((pw, ph), Image.Resampling.BILINEAR)
+
+    pm_base = _pil_to_qpixmap(base)
+    pm_aura = _pil_to_qpixmap(aura)
+    pm_base.setDevicePixelRatio(S)
+    pm_aura.setDevicePixelRatio(S)
+    return pm_base, pm_aura
+
+
+def _make_svg_icon(svg_body: str, color: str = "#9ec4d8", size: int = 16) -> QIcon:
+    """Crisp vector-rendered icon without external files."""
+    pm = QPixmap(size * 2, size * 2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    if svg_body == "tasks":
+        p.drawRoundedRect(QRectF(4, 4, 24, 24), 4, 4)
+        p.drawPolyline(QPolygonF([QPointF(10, 16), QPointF(14.5, 20.5), QPointF(23, 11)]))
+    elif svg_body == "chat":
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(4, 5, 24, 17), 5, 5)
+        p.drawPath(path)
+        p.drawPolyline(QPolygonF([QPointF(10, 22), QPointF(7, 27), QPointF(15, 22)]))
+    elif svg_body == "clip":
+        # Sleek angled paperclip matching the reference screenshot
+        p.translate(16, 16)
+        p.rotate(-42)
+        pen2 = QPen(QColor(color), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen2)
+        path = QPainterPath()
+        path.moveTo(-8, -2)
+        path.lineTo(5, -2)
+        path.arcTo(QRectF(2.5, -2, 5, 5), 90, -180)
+        path.lineTo(-7, 3)
+        path.arcTo(QRectF(-10.5, -4, 7, 7), 270, -180)
+        path.lineTo(4, -4)
+        p.drawPath(path)
+    elif svg_body == "send":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        poly = QPolygonF([QPointF(4, 6), QPointF(28, 16), QPointF(4, 26), QPointF(9, 16)])
+        p.drawPolygon(poly)
+    elif svg_body == "pulse":
+        p.drawPolyline(QPolygonF([
+            QPointF(3, 16), QPointF(8, 16), QPointF(12, 6),
+            QPointF(18, 26), QPointF(22, 16), QPointF(29, 16),
+        ]))
+    p.end()
+    pm.setDevicePixelRatio(2.0)
+    return QIcon(pm)
+
+
+def _fmt_md(text: str) -> str:
+    """Safe HTML escaping + lightweight **bold** and `code` rendering for chat bubbles."""
+    s = (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = re.sub(r"`([^`\n]+)`", r'<code style="background:#0d161f;color:#7ee8fa;padding:1px 4px;border-radius:3px;">\1</code>', s)
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", s)
+    return s.replace("\n", "<br/>")
+
+
+def _ensure_chevron_png() -> str:
+    """Create a razor-sharp 2x chevron-down PNG for QComboBox drop arrows."""
+    import tempfile
+    p = Path(tempfile.gettempdir()) / "storecopilot_chevron_down.png"
+    try:
+        pm = QPixmap(20, 20)
+        pm.fill(Qt.GlobalColor.transparent)
+        pt = QPainter(pm)
+        pt.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#8ea3b5"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        pt.setPen(pen)
+        pt.drawPolyline(QPolygonF([QPointF(5, 7.5), QPointF(10, 12.5), QPointF(15, 7.5)]))
+        pt.end()
+        pm.save(str(p), "PNG")
+    except Exception:
+        pass
+    return str(p).replace("\\", "/")
+
+
+# ── Shared Sci-Fi Dark QSS ──
+APP_QSS = """
+QWidget {
+    color: #eaf2f8;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 12px;
+}
+QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
+QScrollBar:vertical { background: transparent; width: 5px; margin: 2px 0; }
+QScrollBar::handle:vertical { background: rgba(68, 208, 238, 0.30); border-radius: 2px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: rgba(68, 208, 238, 0.62); }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QComboBox {
+    background: rgba(16, 26, 35, 0.90); color: #dbe6ef;
+    border: 1px solid rgba(78, 204, 230, 0.30); border-radius: 7px;
+    padding: 4px 20px 4px 8px; font-size: 11px; font-weight: 600;
+}
+QComboBox:hover { border-color: rgba(78, 214, 242, 0.62); }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 18px; border: none; }
+QComboBox::down-arrow { image: url(__CHEVRON__); width: 10px; height: 10px; margin-right: 4px; }
+QComboBox QAbstractItemView {
+    background: #141e27; color: #eaf2f8; border: 1px solid rgba(68, 208, 238, 0.55);
+    selection-background-color: rgba(14, 116, 144, 0.55); outline: 0; padding: 3px;
+}
+QLineEdit, QPlainTextEdit, QDateTimeEdit {
+    background: rgba(12, 18, 25, 0.85); color: #eaf2f8;
+    border: 1px solid rgba(148, 178, 202, 0.22); border-radius: 7px;
+    padding: 5px 9px; font-size: 12px;
+    selection-background-color: rgba(56, 208, 240, 0.35);
+}
+QLineEdit:focus, QPlainTextEdit:focus, QDateTimeEdit:focus { border-color: rgba(56, 208, 240, 0.65); }
+QPushButton#acceptBtn {
+    background: rgba(16, 185, 129, 0.24); color: #6ee7b7;
+    border: 1px solid rgba(52, 211, 153, 0.65); border-radius: 6px;
+    padding: 3px 11px; font-size: 11px; font-weight: 600;
+}
+QPushButton#acceptBtn:hover { background: rgba(16, 185, 129, 0.38); border-color: #a7f3d0; }
+QPushButton#declineBtn {
+    background: rgba(190, 56, 70, 0.24); color: #fda4af;
+    border: 1px solid rgba(248, 113, 113, 0.55); border-radius: 6px;
+    padding: 3px 11px; font-size: 11px; font-weight: 600;
+}
+QPushButton#declineBtn:hover { background: rgba(220, 38, 38, 0.38); border-color: #fecaca; }
+QPushButton#cyanBtn {
+    background: rgba(20, 184, 224, 0.24); color: #7ee8fa;
+    border: 1px solid rgba(56, 208, 240, 0.55); border-radius: 6px;
+    padding: 3px 10px; font-size: 11px; font-weight: 600;
+}
+QPushButton#cyanBtn:hover { background: rgba(20, 184, 224, 0.38); }
+QPushButton#ghostBtn {
+    background: rgba(148, 178, 202, 0.10); color: #b7c8d6;
+    border: 1px solid rgba(148, 178, 202, 0.20); border-radius: 5px;
+    padding: 2px 7px; font-size: 11px;
+}
+QPushButton#ghostBtn:hover { color: #7ee8fa; border-color: rgba(56, 208, 240, 0.52); }
+QPushButton#attBtn {
+    background: rgba(250, 204, 21, 0.12); color: #fde047;
+    border: 1px solid rgba(250, 204, 21, 0.38); border-radius: 5px;
+    padding: 2px 7px; font-size: 11px;
+}
+QPushButton#attBtn:hover { background: rgba(250, 204, 21, 0.24); }
+QPushButton#tabBtn {
+    background: transparent; color: #8ea3b5; border: 1px solid transparent;
+    border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600;
+}
+QPushButton#tabBtn:checked {
+    background: rgba(20, 108, 134, 0.30); color: #7ee8fa; border-color: rgba(56, 208, 240, 0.45);
+}
+QPushButton#filterPill {
+    background: rgba(16, 25, 34, 0.55); color: #8ea3b5;
+    border: 1px solid rgba(148, 178, 202, 0.18); border-radius: 10px;
+    padding: 2px 10px; font-size: 11px;
+}
+QPushButton#filterPill:checked {
+    background: rgba(14, 116, 144, 0.32); color: #7ee8fa; border-color: rgba(56, 208, 240, 0.48);
+}
+QPushButton#minBtn {
+    background: transparent; color: #8ea3b5; border: 1px solid transparent;
+    border-radius: 6px; padding: 2px 7px; font-size: 11px;
+}
+QPushButton#minBtn:hover { color: #eaf2f8; background: rgba(56, 208, 240, 0.10); border-color: rgba(56, 208, 240, 0.35); }
+QFrame#taskCard {
+    background: rgba(25, 37, 49, 0.78);
+    border: 1px solid rgba(92, 198, 224, 0.18);
+    border-radius: 9px;
+}
+QFrame#taskCard:hover { background: rgba(30, 44, 58, 0.90); border-color: rgba(78, 214, 242, 0.42); }
+QFrame#taskCardDue {
+    background: rgba(38, 36, 26, 0.85);
+    border: 1px solid rgba(250, 204, 21, 0.58);
+    border-radius: 9px;
+}
+QFrame#msgAi {
+    background: rgba(24, 36, 48, 0.88);
+    border: 1px solid rgba(92, 198, 224, 0.18);
+    border-radius: 10px;
+}
+QFrame#msgUser {
+    background: rgba(14, 134, 168, 0.30);
+    border: 1px solid rgba(56, 208, 240, 0.46);
+    border-radius: 10px;
+}
+QFrame#expNote {
+    background: rgba(250, 204, 21, 0.10);
+    border: 1px solid rgba(250, 204, 21, 0.35);
+    border-radius: 6px;
+}
+"""
+
+
+def _exclude_from_capture(widget_or_hwnd) -> bool:
+    """Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE (0x11): visible to human eyes, 100% invisible to screenshots!"""
+    try:
+        hwnd = int(widget_or_hwnd.winId()) if hasattr(widget_or_hwnd, "winId") else int(widget_or_hwnd)
+        if not hwnd:
+            return False
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.SetWindowDisplayAffinity.restype = ctypes.c_bool
+        return bool(u.SetWindowDisplayAffinity(hwnd, 0x00000011))
+    except Exception:
+        return False
+
+
+def _apply_click_through(widget) -> None:
+    """Win32 WS_EX_TRANSPARENT | WS_EX_LAYERED: 100% click-through for both human & SendInput clicks."""
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        get_fn = u.GetWindowLongPtrW if hasattr(u, "GetWindowLongPtrW") else u.GetWindowLongW
+        set_fn = u.SetWindowLongPtrW if hasattr(u, "SetWindowLongPtrW") else u.SetWindowLongW
+        ex = int(get_fn(ctypes.c_void_p(hwnd), GWL_EXSTYLE))
+        set_fn(ctypes.c_void_p(hwnd), GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+    except Exception:
+        pass
+
+
+class MiniScanPill(QWidget):
+    """Click-through corner status pill during inspection.
+    - Passes ALL clicks (human & AI SendInput) straight through to pagination/buttons underneath.
+    - Smoothly fades translucent when cursor hovers over it so humans can clearly see underneath.
+    - Invisible to screenshots via WDA_EXCLUDEFROMCAPTURE.
+    """
+
+    def __init__(self, on_stop_cb):
+        super().__init__()
+        self._on_stop_cb = on_stop_cb
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFixedHeight(54)
+        self.setMinimumWidth(290)
+        self.setMaximumWidth(480)
+        self._cur_opacity = 0.98
+        self._target_opacity = 0.98
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame#scanPill { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #1a2a38,stop:1 #111c26);"
+            "border: 1px solid rgba(68, 208, 238, 0.72); border-radius: 17px; }"
+        )
+        card.setObjectName("scanPill")
+        from PyQt6.QtWidgets import QGraphicsDropShadowEffect
+        sh = QGraphicsDropShadowEffect(card)
+        sh.setBlurRadius(16)
+        sh.setOffset(0, 3)
+        sh.setColor(QColor(0, 8, 16, 170))
+        card.setGraphicsEffect(sh)
+
+        hl = QHBoxLayout(card)
+        hl.setContentsMargins(13, 0, 10, 0)
+        hl.setSpacing(8)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color:#38d2ee; font-size:10px; border:none; background:transparent;")
+        hl.addWidget(self.dot)
+        self.lbl = QLabel("正在启动只读巡检...")
+        self.lbl.setStyleSheet("color:#d9f3fc; font-size:11.5px; font-weight:600; border:none; background:transparent;")
+        hl.addWidget(self.lbl, 1)
+        self.stop_b = QLabel("Ctrl+Alt+S 急停")
+        self.stop_b.setStyleSheet(
+            "QLabel { background: rgba(190,56,70,0.28); color:#fda4af; border:1px solid rgba(248,113,113,0.58);"
+            "border-radius:9px; padding:2px 8px; font-size:10.5px; font-weight:700; }"
+        )
+        hl.addWidget(self.stop_b)
+        outer.addWidget(card)
+
+        self._pulse_on = True
+        self._pt = QTimer(self)
+        self._pt.timeout.connect(self._blink)
+        self._pt.start(550)
+
+        # Lightweight hover-fade timer (active only while pill is visible)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.timeout.connect(self._tick_hover_fade)
+        self._hover_timer.start(50)
+
+    def _blink(self):
+        if not self.isVisible():
+            return
+        self._pulse_on = not self._pulse_on
+        self.dot.setStyleSheet(
+            f"color:{'#38d2ee' if self._pulse_on else 'rgba(56,210,238,0.28)'}; font-size:10px; border:none; background:transparent;"
+        )
+
+    def _tick_hover_fade(self):
+        if not self.isVisible():
+            return
+        pos = QCursor.pos()
+        rect = self.frameGeometry().adjusted(-10, -10, 10, 10)
+        self._target_opacity = 0.18 if rect.contains(pos) else 0.98
+        diff = self._target_opacity - self._cur_opacity
+        if abs(diff) > 0.01:
+            # Smooth fast fade-out, gentle fade-in
+            step = 0.40 if diff < 0 else 0.22
+            self._cur_opacity += diff * step
+            self.setWindowOpacity(self._cur_opacity)
+        elif abs(self.windowOpacity() - self._target_opacity) > 0.01:
+            self._cur_opacity = self._target_opacity
+            self.setWindowOpacity(self._cur_opacity)
+
+    def set_hotkey_label(self, spec: str):
+        s = (spec or "").strip()
+        self.stop_b.setText(f"{s} 急停" if s else "急停热键未设置")
+        self.adjustSize()
+
+    def set_text(self, s: str):
+        short = s if len(s) <= 30 else (s[:29] + "…")
+        self.lbl.setText(short)
+        self.adjustSize()
+        # Keep right edge anchored neatly while text width changes
+        if self.isVisible():
+            scr = QApplication.primaryScreen().availableGeometry()
+            self.move(scr.right() - self.width() - 18, scr.bottom() - self.height() - 18)
+
+    def show_bottom_right(self):
+        scr = QApplication.primaryScreen().availableGeometry()
+        self.adjustSize()
+        self.move(scr.right() - self.width() - 18, scr.bottom() - self.height() - 18)
+        self._cur_opacity = 0.98
+        self._target_opacity = 0.98
+        self.setWindowOpacity(self._cur_opacity)
+        self.show()
+        self.raise_()
+        _exclude_from_capture(self)
+        _apply_click_through(self)
+
+
+class DarkDialog(QDialog):
+    """Frameless dark glowing in-app dialog (replaces native prompt/confirm/setup)."""
+
+    def __init__(self, parent, title: str, hint: str = "", ok_text: str = "确定", allow_cancel: bool = True):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(410)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background: #16222d; border: 1px solid rgba(68, 208, 238, 0.60); border-radius: 12px; }"
+        )
+        self.lay = QVBoxLayout(card)
+        self.lay.setContentsMargins(16, 14, 16, 14)
+        self.lay.setSpacing(9)
+        t_lbl = QLabel(title)
+        t_lbl.setStyleSheet("color:#7ee8fa; font-size:13px; font-weight:700; border:none; background:transparent;")
+        self.lay.addWidget(t_lbl)
+        if hint:
+            h_lbl = QLabel(hint)
+            h_lbl.setWordWrap(True)
+            h_lbl.setStyleSheet("color:#9ab0c2; font-size:11.5px; border:none; background:transparent;")
+            self.lay.addWidget(h_lbl)
+        self.content_lay = QVBoxLayout()
+        self.content_lay.setSpacing(7)
+        self.lay.addLayout(self.content_lay)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        if allow_cancel:
+            cbtn = QPushButton("取消")
+            cbtn.setObjectName("minBtn")
+            cbtn.clicked.connect(self.reject)
+            btn_row.addWidget(cbtn)
+        okbtn = QPushButton(ok_text)
+        okbtn.setObjectName("cyanBtn")
+        okbtn.clicked.connect(self.accept)
+        btn_row.addWidget(okbtn)
+        self.lay.addLayout(btn_row)
+        outer.addWidget(card)
+
+
+class _HudSignals(QWidget):
+    orb_clicked = pyqtSignal(int, int)
+    board_ready = pyqtSignal(list, list)
+    models_ready = pyqtSignal(list, list)
+    nas_synced = pyqtSignal(dict)
+    chat_reply = pyqtSignal(dict)
+    image_reply = pyqtSignal(dict)
+    scan_progress = pyqtSignal(int, int, str)
+    scan_finished = pyqtSignal(dict)
+    toast_sig = pyqtSignal(str, int)
+    auth_needed = pyqtSignal()
+    decline_done = pyqtSignal(dict)
+    hide_for_cap = pyqtSignal()
+    show_after_cap = pyqtSignal()
+    hard_exp_saved = pyqtSignal(dict)
+    thumb_ready = pyqtSignal(str, str)  # (asset_key, local_file_path)
+    my_exps_ready = pyqtSignal(list)
+    alert_sig = pyqtSignal(str, str)
+    hotkey_stop = pyqtSignal()
+
+
+class StoreCopilotHud(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("StoreCopilot")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(WIN_W, WIN_H)
+        self.setStyleSheet(APP_QSS.replace("__CHEVRON__", _ensure_chevron_png()))
+
+        self.cfg = load_config()
+        self._online = False
+        self._auth_error = False
+        self._asking_code = False
+
+        self.state = "orb"        # 'orb' | 'bar' | 'drawer'
+        self.drawer_mode = None   # 'tasks' | 'chat' | None
+        self.task_subtab = "tasks"
+        self.task_filter = "all"
+        self.drawer_tall = False
+        self.drawer_h = DRAWER_H_NORMAL
+        self.strip_visible = False
+
+        self.cached_tasks = []
+        self.cached_rems = []
+        self.chat_models = []
+        self.img_models = []
+        self.selected_img_model_id = self.cfg.get("last_img_model_id")
+        self.chat_msgs = self._load_chat_history()
+        self.pending_img_b64 = None
+        self.pending_img_name = ""
+        self._thumb_cache = {}  # asset_key -> QPixmap
+        self._thumb_fetching = set()
+        self.last_active_count = None
+        self._last_task_status = {}  # tid -> status (detects boss override declined->accepted)
+        self._cap_hidden_ev = threading.Event()
+        self._exclude_ok = False
+        self.scan_pill = MiniScanPill(self.stop_scan)
+
+        self._scan_running = False
+        self._scan_stop = threading.Event()
+        self._scan_msg = ""
+
+        # Animation state (ALL rendered inside ONE paintEvent — 0 OS window resizes!)
+        self._breath_phase = 0.0
+        self._bar_anim_prog = 1.0      # 0 -> 1 liquid stretch out from both sides of ⚡ Orb
+        self._bar_anim_active = False
+        self._bar_anim_closing = False
+        self._bar_snapshot = None
+        self._orb_pm = None
+        self._orb_badge_cached = -1
+        self._drawer_anim_prog = 0.0   # 0 -> 1 elastic "甩鼻涕" whip from icon
+        self._drawer_anim_active = False
+        self._drawer_anim_closing = False
+        self._drawer_snapshot = None
+        self._tail_x = 105.0           # logical x inside capsule bar
+        self._tail_target_x = 105.0
+        self._drag_offset = None
+        self._toast_text = ""
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
+        # Cached HiDPI glow/glass pixmaps
+        self._pm_cache = {}
+        self._dpr = max(1.0, float(self.devicePixelRatioF()))
+
+        # Signals for thread-safe UI updates
+        self.sig = _HudSignals()
+        self.sig.orb_clicked.connect(self._on_orb_clicked)
+        self.sig.board_ready.connect(self._on_board_ready)
+        self.sig.models_ready.connect(self._on_models_ready)
+        self.sig.nas_synced.connect(self._on_nas_synced)
+        self.sig.chat_reply.connect(self._on_chat_reply)
+        self.sig.image_reply.connect(self._on_image_reply)
+        self.sig.scan_progress.connect(self._on_scan_progress)
+        self.sig.scan_finished.connect(self._on_scan_finished)
+        self.sig.toast_sig.connect(self.show_toast)
+        self.sig.auth_needed.connect(self.prompt_access_code)
+        self.sig.decline_done.connect(self._on_decline_done)
+        self.sig.hide_for_cap.connect(self._do_hide_for_cap)
+        self.sig.show_after_cap.connect(self._do_show_after_cap)
+        self.sig.hard_exp_saved.connect(self._on_hard_exp_saved)
+        self.sig.thumb_ready.connect(self._on_thumb_ready)
+        self.sig.my_exps_ready.connect(self._show_my_exps_dialog)
+        self.sig.alert_sig.connect(self._show_styled_alert)
+        self.sig.hotkey_stop.connect(self._on_hotkey_stop)
+        self._active_alerts = []
+        self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw)
+        self._apply_stop_hotkey(self.cfg.get("stop_hotkey") or "Ctrl+Alt+S", silent=True)
+
+        self._build_ui()
+        self._position_widgets()
+
+        # Pre-warm pixmaps + Orb snapshot so VERY first click is 100% instant (<0.2ms paint)!
+        self._get_panel_pms(BAR_W, BAR_H, 0)
+        self._get_panel_pms(DRAWER_W, DRAWER_H_NORMAL, int(round(self._btn_center_x("tasks"))))
+        self._get_panel_pms(DRAWER_W, DRAWER_H_NORMAL, int(round(self._btn_center_x("chat"))))
+        self._get_orb_pixmap()
+
+        # Serene ~30fps breathing cyan neon glow timer (only ticks while visible!)
+        self._breath_timer = QTimer(self)
+        self._breath_timer.timeout.connect(self._tick_breath)
+        self._breath_timer.start(33)
+
+        # Keep untouched locked Orb from orb_thread.py!
+        self.orb = TransparentOrbThread(
+            init_x=140,
+            init_y=560,
+            on_click_cb=lambda ox, oy: self.sig.orb_clicked.emit(ox, oy),
+        )
+        self._setup_tray()
+        self._exclude_ok = _exclude_from_capture(self)
+
+        # Background polling timers
+        self._hb_timer = QTimer(self)
+        self._hb_timer.timeout.connect(self._sync_nas_async)
+        self._hb_timer.start(25000)
+
+        self._board_timer = QTimer(self)
+        self._board_timer.timeout.connect(self._fetch_board_async)
+        self._board_timer.start(12000)
+
+        # Initial sync / first-run setup
+        if self.cfg.get("configured"):
+            self._sync_nas_async()
+            self._load_models_async()
+            self._fetch_board_async()
+        else:
+            QTimer.singleShot(300, lambda: self._open_from_orb(140, 560, open_setup=True))
+
+    # ── UI Construction ──
+    def _build_ui(self):
+        # 1. Bottom Capsule Bar Container (transparent bg — panel drawn in paintEvent!)
+        self.bar_widget = QWidget(self)
+        self.bar_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        bh = QHBoxLayout(self.bar_widget)
+        bh.setContentsMargins(10, 0, 10, 0)
+        bh.setSpacing(6)
+
+        self.drag_lbl = QLabel("⠿")
+        self.drag_lbl.setToolTip("按住拖动窗口")
+        self.drag_lbl.setStyleSheet("color:#6c8397; font-size:15px; padding:4px 2px;")
+        self.drag_lbl.setCursor(Qt.CursorShape.SizeAllCursor)
+        bh.addWidget(self.drag_lbl)
+
+        self.conn_dot = QPushButton()
+        self.conn_dot.setFixedSize(9, 9)
+        self.conn_dot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.conn_dot.clicked.connect(lambda: self.open_setup_modal(False))
+        self._refresh_conn_dot()
+        bh.addWidget(self.conn_dot)
+
+        self.logo_btn = QPushButton("⚡")
+        self.logo_btn.setFixedSize(32, 32)
+        self.logo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logo_btn.setToolTip("点击收回 Logo 悬浮球")
+        self.logo_btn.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #0891b2,stop:0.6 #2563eb,stop:1 #6d28d9);"
+            "border: 1px solid rgba(125,236,255,0.68); border-radius: 9px; color:white; font-size:14px; font-weight:900; }"
+            "QPushButton:hover { border-color: #a5f3fc; }"
+        )
+        self.logo_btn.clicked.connect(self.collapse_to_orb)
+        bh.addWidget(self.logo_btn)
+
+        self.btn_tasks = QPushButton()
+        self.btn_tasks.setFixedSize(32, 32)
+        self.btn_tasks.setCheckable(True)
+        self.btn_tasks.setIcon(_make_svg_icon("tasks", "#9ec4d8", 16))
+        self.btn_tasks.setIconSize(QSize(16, 16))
+        self.btn_tasks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_tasks.setToolTip("展开/收起 任务与定时提醒")
+        self._style_sq_btn(self.btn_tasks, False)
+        self.btn_tasks.clicked.connect(lambda: self.toggle_drawer("tasks"))
+        bh.addWidget(self.btn_tasks)
+
+        # Red unread badge hugging btn_tasks top-right
+        self.badge_lbl = QLabel("0", self.bar_widget)
+        self.badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge_lbl.setFixedHeight(15)
+        self.badge_lbl.setMinimumWidth(15)
+        self.badge_lbl.setStyleSheet(
+            "background:#ef4444; color:white; font-size:9px; font-weight:800; border-radius:7px; padding:0 3px;"
+        )
+        self.badge_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self.btn_chat = QPushButton()
+        self.btn_chat.setFixedSize(32, 32)
+        self.btn_chat.setCheckable(True)
+        self.btn_chat.setIcon(_make_svg_icon("chat", "#9ec4d8", 16))
+        self.btn_chat.setIconSize(QSize(16, 16))
+        self.btn_chat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_chat.setToolTip("展开/收起 AI 对话与经验库")
+        self._style_sq_btn(self.btn_chat, False)
+        self.btn_chat.clicked.connect(lambda: self.toggle_drawer("chat"))
+        bh.addWidget(self.btn_chat)
+
+        self.plat_cb = QComboBox()
+        self.plat_cb.setFixedWidth(92)
+        self._fill_platforms()
+        self.plat_cb.currentTextChanged.connect(self._on_platform_changed)
+        bh.addWidget(self.plat_cb)
+
+        self.mod_cb = QComboBox()
+        self.mod_cb.setFixedWidth(136)
+        self.mod_cb.addItem("● 默认主模型", None)
+        self.mod_cb.currentIndexChanged.connect(self._on_chat_model_changed)
+        bh.addWidget(self.mod_cb)
+
+        self.incog_cb = QCheckBox("无痕")
+        self.incog_cb.setChecked(bool(self.cfg.get("prefer_incognito", False)))
+        self.incog_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.incog_cb.setToolTip("勾选后：巡检找不到目标窗口时，自动启动无痕浏览器（不会打开有痕窗口）")
+        self.incog_cb.setStyleSheet(
+            "QCheckBox { color:#cbd5e1; font-size:11.5px; spacing:4px; background:transparent; border:none; padding:0 2px; }"
+            "QCheckBox::indicator { width:13px; height:13px; border-radius:3px; border:1px solid rgba(100,196,228,0.55); background:rgba(15,24,34,0.85); }"
+            "QCheckBox::indicator:checked { background:rgba(14,165,201,0.88); border-color:#67e8f9; }"
+            "QCheckBox:hover { color:#eaf2f8; }"
+        )
+        self.incog_cb.toggled.connect(self._on_incog_toggled)
+        bh.addWidget(self.incog_cb)
+
+        div = QFrame()
+        div.setFixedSize(1, 22)
+        div.setStyleSheet("background: rgba(148,178,202,0.20); border:none;")
+        bh.addWidget(div)
+
+        self.bar_input = _PasteLineEdit(self._on_image_pasted)
+        self.bar_input.setPlaceholderText("输入对话、@经验 直接入库、Ctrl+V 贴图，或「生成主图：...」")
+        self.bar_input.setStyleSheet(
+            "QLineEdit { background:transparent; border:none; color:#eaf2f8; font-size:12px; padding:4px 2px; }"
+        )
+        self.bar_input.returnPressed.connect(self.send_chat)
+        bh.addWidget(self.bar_input, 1)
+
+        self.clip_btn = QPushButton()
+        self.clip_btn.setFixedSize(28, 28)
+        self.clip_btn.setIcon(_make_svg_icon("clip", "#8ea3b5", 15))
+        self.clip_btn.setIconSize(QSize(15, 15))
+        self.clip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clip_btn.setToolTip("附加截图问 AI")
+        self.clip_btn.setStyleSheet("QPushButton { background:transparent; border:none; border-radius:6px; } QPushButton:hover { background:rgba(56,208,240,0.12); }")
+        self.clip_btn.clicked.connect(self._pick_chat_image)
+        bh.addWidget(self.clip_btn)
+
+        self.send_btn = QPushButton()
+        self.send_btn.setFixedSize(28, 28)
+        self.send_btn.setIcon(_make_svg_icon("send", "#18c8ec", 16))
+        self.send_btn.setIconSize(QSize(16, 16))
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.setToolTip("发送")
+        self.send_btn.setStyleSheet("QPushButton { background:transparent; border:none; border-radius:6px; } QPushButton:hover { background:rgba(56,208,240,0.14); }")
+        self.send_btn.clicked.connect(self.send_chat)
+        bh.addWidget(self.send_btn)
+
+        self.scan_btn = QPushButton("▶ 巡检")
+        self.scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scan_btn.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 rgba(14,165,210,0.36),stop:1 rgba(37,99,235,0.36));"
+            "color:#7ee8fa; border:1px solid rgba(56,208,240,0.58); border-radius:7px; padding:5px 10px; font-size:11px; font-weight:700; }"
+            "QPushButton:hover { background: rgba(14,165,210,0.52); }"
+            "QPushButton:disabled { opacity:0.5; }"
+        )
+        self.scan_btn.clicked.connect(self.start_scan)
+        bh.addWidget(self.scan_btn)
+
+        self.stop_btn = QPushButton("■ 急停")
+        self.stop_btn.setObjectName("declineBtn")
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.hide()
+        self.stop_btn.clicked.connect(self.stop_scan)
+        bh.addWidget(self.stop_btn)
+
+        close_btn = QPushButton("✕")
+        close_btn.setFixedSize(22, 22)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("退出程序")
+        close_btn.setStyleSheet("QPushButton { background:transparent; border:none; color:#6c8397; font-size:13px; } QPushButton:hover { color:#fb7185; }")
+        close_btn.clicked.connect(self.close_app)
+        bh.addWidget(close_btn)
+
+        # 2. Live Inspection Strip (sits right above capsule bar when scanning!)
+        self.strip_widget = QWidget(self)
+        self.strip_widget.setStyleSheet(
+            "background: rgba(14, 72, 92, 0.90); border: 1px solid rgba(56, 208, 240, 0.45); border-radius: 8px;"
+        )
+        sh = QHBoxLayout(self.strip_widget)
+        sh.setContentsMargins(12, 0, 8, 0)
+        sh.setSpacing(8)
+        dot_s = QLabel("●")
+        dot_s.setStyleSheet("color:#38d2ee; font-size:10px; border:none; background:transparent;")
+        sh.addWidget(dot_s)
+        self.strip_lbl = QLabel("巡检中...")
+        self.strip_lbl.setStyleSheet("color:#d4f3fc; font-size:11.5px; border:none; background:transparent;")
+        sh.addWidget(self.strip_lbl, 1)
+        strip_stop = QPushButton("■ 急停")
+        strip_stop.setObjectName("declineBtn")
+        strip_stop.clicked.connect(self.stop_scan)
+        sh.addWidget(strip_stop)
+        self.strip_widget.hide()
+
+        # 3. Separated Floating Drawer Content (Tasks / Reminders / Chat)
+        self.drawer_widget = QWidget(self)
+        self.drawer_widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        dl = QVBoxLayout(self.drawer_widget)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+
+        # Header
+        head = QFrame()
+        head.setFixedHeight(40)
+        head.setStyleSheet(
+            "QFrame { background: rgba(28, 41, 54, 0.65); border-bottom: 1px solid rgba(148,178,202,0.16);"
+            "border-top-left-radius: 11px; border-top-right-radius: 11px; }"
+        )
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(14, 0, 12, 0)
+        hl.setSpacing(8)
+        pulse_ico = QLabel()
+        pulse_ico.setPixmap(_make_svg_icon("pulse", "#38d2ee", 16).pixmap(16, 16))
+        pulse_ico.setStyleSheet("border:none; background:transparent;")
+        hl.addWidget(pulse_ico)
+        self.drawer_title_lbl = QLabel("Autonomous Agent Tasks")
+        self.drawer_title_lbl.setStyleSheet("font-size:13px; font-weight:700; color:#f0f7fc; border:none; background:transparent;")
+        hl.addWidget(self.drawer_title_lbl)
+        self.active_pill = QLabel("0 Active")
+        self.active_pill.setStyleSheet(
+            "background: rgba(14,116,144,0.36); color:#7ee8fa; border:1px solid rgba(56,208,240,0.40);"
+            "border-radius:10px; padding:1px 9px; font-size:10.5px; font-weight:600;"
+        )
+        hl.addWidget(self.active_pill)
+        hl.addStretch()
+
+        self.tabs_wrap = QWidget()
+        self.tabs_wrap.setStyleSheet("background:transparent; border:none;")
+        tl = QHBoxLayout(self.tabs_wrap)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(4)
+        self.tab_tasks = QPushButton("今日任务")
+        self.tab_tasks.setObjectName("tabBtn")
+        self.tab_tasks.setCheckable(True)
+        self.tab_tasks.setChecked(True)
+        self.tab_tasks.clicked.connect(lambda: self._set_subtab("tasks"))
+        self.tab_rems = QPushButton("定时提醒")
+        self.tab_rems.setObjectName("tabBtn")
+        self.tab_rems.setCheckable(True)
+        self.tab_rems.clicked.connect(lambda: self._set_subtab("reminders"))
+        tl.addWidget(self.tab_tasks)
+        tl.addWidget(self.tab_rems)
+        hl.addWidget(self.tabs_wrap)
+
+        self.my_exp_btn = QPushButton("📚 经验")
+        self.my_exp_btn.setObjectName("minBtn")
+        self.my_exp_btn.setToolTip("查看/删除我的个人经验（输入 @经验 可直接写入硬经验）")
+        self.my_exp_btn.hide()
+        self.my_exp_btn.clicked.connect(self._open_my_exps)
+        hl.addWidget(self.my_exp_btn)
+
+        self.clear_chat_btn = QPushButton("清空")
+        self.clear_chat_btn.setObjectName("minBtn")
+        self.clear_chat_btn.hide()
+        self.clear_chat_btn.clicked.connect(self._clear_chat)
+        hl.addWidget(self.clear_chat_btn)
+
+        self.tall_btn = QPushButton("高")
+        self.tall_btn.setObjectName("minBtn")
+        self.tall_btn.clicked.connect(self._toggle_tall)
+        hl.addWidget(self.tall_btn)
+
+        cfg_btn = QPushButton("⚙")
+        cfg_btn.setObjectName("minBtn")
+        cfg_btn.setToolTip("配置 NAS 地址 / 接入码 / 姓名")
+        cfg_btn.clicked.connect(lambda: self.open_setup_modal(False))
+        hl.addWidget(cfg_btn)
+
+        min_btn = QPushButton("Minimize [–]")
+        min_btn.setObjectName("minBtn")
+        min_btn.clicked.connect(self.collapse_drawer)
+        hl.addWidget(min_btn)
+        dl.addWidget(head)
+
+        # Filter pills row (only on tasks tab)
+        self.filter_wrap = QWidget()
+        self.filter_wrap.setStyleSheet("background:transparent;")
+        fl = QHBoxLayout(self.filter_wrap)
+        fl.setContentsMargins(14, 6, 14, 2)
+        fl.setSpacing(6)
+        self.fp_btns = {}
+        for key, label in [("all", "全部"), ("todo", "只看待办"), ("plat", "仅当前平台")]:
+            b = QPushButton(label)
+            b.setObjectName("filterPill")
+            b.setCheckable(True)
+            b.setChecked(key == "all")
+            b.clicked.connect(lambda _, k=key: self._set_filter(k))
+            fl.addWidget(b)
+            self.fp_btns[key] = b
+        fl.addStretch()
+        dl.addWidget(self.filter_wrap)
+
+        # Scroll area body
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll_inner = QWidget()
+        self.body_lay = QVBoxLayout(self.scroll_inner)
+        self.body_lay.setContentsMargins(12, 7, 12, 8)
+        self.body_lay.setSpacing(7)
+        self.body_lay.addStretch()
+        self.scroll.setWidget(self.scroll_inner)
+        dl.addWidget(self.scroll, 1)
+
+        # Footer
+        self.foot = QFrame()
+        self.foot.setFixedHeight(42)
+        self.foot.setStyleSheet(
+            "QFrame { background: rgba(14, 22, 30, 0.72); border-top: 1px solid rgba(148,178,202,0.16);"
+            "border-bottom-left-radius: 11px; border-bottom-right-radius: 11px; }"
+        )
+        self.foot_lay = QHBoxLayout(self.foot)
+        self.foot_lay.setContentsMargins(12, 0, 12, 0)
+        self.foot_lay.setSpacing(8)
+        dl.addWidget(self.foot)
+
+        self.drawer_widget.hide()
+        self.bar_widget.hide()
+
+        # Subtle floating toast label
+        self.toast_lbl = QLabel(self)
+        self.toast_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.toast_lbl.setStyleSheet(
+            "background: rgba(16, 26, 36, 0.96); color:#eaf2f8; border:1px solid rgba(68,208,238,0.65);"
+            "border-radius:13px; padding:5px 14px; font-size:11.5px; font-weight:600;"
+        )
+        self.toast_lbl.hide()
+
+    def _style_sq_btn(self, btn: QPushButton, active: bool):
+        if active:
+            btn.setStyleSheet(
+                "QPushButton { background: rgba(14,116,144,0.38); border:1px solid rgba(78,218,246,0.82); border-radius:8px; }"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton { background: rgba(24,38,52,0.80); border:1px solid rgba(78,198,224,0.30); border-radius:8px; }"
+                "QPushButton:hover { border-color: rgba(78,214,242,0.65); }"
+            )
+
+    def _position_widgets(self):
+        self.bar_widget.setGeometry(PAD, BAR_Y, BAR_W, BAR_H)
+        self._place_badge()
+        self.strip_widget.setGeometry(PAD + 6, STRIP_Y - 2, BAR_W - 12, STRIP_H - 2)
+        dy = self._drawer_top_y()
+        self.drawer_widget.setGeometry(PAD, dy, DRAWER_W, self.drawer_h)
+
+    def _place_badge(self):
+        bx = self.btn_tasks.x() + self.btn_tasks.width() - 10
+        by = max(2, self.btn_tasks.y() - 5)
+        self.badge_lbl.adjustSize()
+        self.badge_lbl.move(bx, by)
+        self.badge_lbl.raise_()
+
+    def _drawer_top_y(self) -> int:
+        bar_top = STRIP_Y if self.strip_visible else BAR_Y
+        return bar_top - GAP_H - self.drawer_h
+
+    def _btn_center_x(self, mode: str) -> float:
+        btn = self.btn_chat if mode == "chat" else self.btn_tasks
+        if btn.width() > 0 and btn.x() > 0:
+            return float(btn.x() + btn.width() / 2.0)
+        return 144.0 if mode == "chat" else 105.0
+
+    def _get_panel_pms(self, w: int, h: int, tail_x: int):
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (w, h, int(tail_x), round(dpr, 2))
+        cached = self._pm_cache.get(key)
+        if cached is not None:
+            return cached
+        res = _render_panel_layers(w, h, PAD, tail_x, dpr=dpr)
+        if len(self._pm_cache) > 16:
+            self._pm_cache.pop(next(iter(self._pm_cache)))
+        self._pm_cache[key] = res
+        return res
+
+    # ── Breathing Glow + Single-Pass Hardware-Smooth paintEvent ──
+    def _tick_breath(self):
+        if self.state == "orb" or not self.isVisible():
+            return
+        self._breath_phase += 0.065  # ~3.2s calm breathing pulse
+        self.update()
+
+    def paintEvent(self, event):
+        if self.state == "orb":
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        breath = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(self._breath_phase))
+
+        # ── 1. Bottom Capsule Bar (Stage 1: Orb gently shrinks to exact icon size; Stage 2: stretches BOTH ways!) ──
+        if self._bar_anim_active:
+            u = max(0.0, self._bar_anim_prog)
+            u_clamp = min(1.0, u)
+            anchor_x = PAD + self._logo_center_x()
+            anchor_y = BAR_Y + BAR_H / 2.0
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            orb_exact_sz = 96.0 / dpr          # EXACT pixel-for-pixel match with orb_thread.py (64.0 at 150% DPI!)
+            icon_match_sz = 46.0               # matches 32px logo_btn inner square + orb's outer glow padding
+
+            # Stage 2: capsule stretches out starting gently as Orb settles (0.20 -> 1.0)
+            stretch_u = max(0.0, min(1.0, (u_clamp - 0.20) / 0.80))
+            stretch_e = 1.0 - (1.0 - stretch_u) ** 3 if not self._bar_anim_closing else stretch_u ** 2 * (3.0 - 2.0 * stretch_u)
+
+            half_icon = 20.0
+            cur_left = anchor_x - half_icon - (anchor_x - half_icon - PAD) * stretch_e
+            cur_right = anchor_x + half_icon + (PAD + BAR_W - (anchor_x + half_icon)) * stretch_e
+            cur_left = max(PAD - 4.0, cur_left)
+            cur_w = max(half_icon * 2.0, cur_right - cur_left)
+
+            cur_h = BAR_H
+            if stretch_e > 0.01:
+                bar_base, bar_aura = self._get_panel_pms(BAR_W, BAR_H, 0)
+                glow_rect = QRectF(cur_left, BAR_Y, cur_w, cur_h)
+                dpr_pm = bar_base.devicePixelRatio()
+                cap_log = PAD + RADIUS + 12
+                full_h_log = BAR_H + PAD * 2
+                cap_src = cap_log * dpr_pm
+                mid_src_w = (BAR_W + PAD * 2 - 2 * cap_log) * dpr_pm
+                src_h = full_h_log * dpr_pm
+                dest_y = BAR_Y - PAD
+                total_dest_w = cur_w + PAD * 2
+                draw_cap = min(float(cap_log), total_dest_w / 2.0)
+                mid_dest_w = max(0.0, total_dest_w - 2.0 * draw_cap)
+                src_cap_used = draw_cap * dpr_pm
+
+                def _draw_3slice(pm: QPixmap):
+                    p.drawPixmap(QRectF(cur_left - PAD, dest_y, draw_cap, full_h_log), pm, QRectF(0, 0, src_cap_used, src_h))
+                    if mid_dest_w > 0.5:
+                        p.drawPixmap(QRectF(cur_left - PAD + draw_cap, dest_y, mid_dest_w, full_h_log), pm, QRectF(cap_src, 0, mid_src_w, src_h))
+                    p.drawPixmap(QRectF(cur_left - PAD + total_dest_w - draw_cap, dest_y, draw_cap, full_h_log), pm, QRectF(pm.width() - src_cap_used, 0, src_cap_used, src_h))
+
+                p.save()
+                g_alpha = min(1.0, stretch_e * 1.45)
+                p.setOpacity(g_alpha)
+                _draw_3slice(bar_base)
+                p.setOpacity(g_alpha * breath)
+                _draw_3slice(bar_aura)
+                p.restore()
+
+                if self._bar_snapshot is not None:
+                    p.save()
+                    clip_path = QPainterPath()
+                    clip_path.addRoundedRect(glow_rect.adjusted(2, 1, -2, -1), RADIUS - 1, RADIUS - 1)
+                    p.setClipPath(clip_path)
+                    p.setOpacity(min(1.0, stretch_e * 2.1))
+                    p.drawPixmap(PAD, BAR_Y, self._bar_snapshot)
+                    p.restore()
+
+            # Stage 1: Orb gently shrinks from EXACT 96/dpr (0px jump!) -> icon_match_sz with smoothstep S-curve
+            if self._orb_pm is not None:
+                shrink_t = min(1.0, u_clamp / 0.36)
+                shrink_e = shrink_t * shrink_t * (3.0 - 2.0 * shrink_t)  # zero sudden pop at frame 0!
+                orb_draw_sz = orb_exact_sz + (icon_match_sz - orb_exact_sz) * shrink_e
+                if u_clamp < 0.32:
+                    orb_alpha = 1.0
+                else:
+                    orb_alpha = max(0.0, 1.0 - (u_clamp - 0.32) / 0.24)
+                if orb_alpha > 0.01:
+                    p.save()
+                    p.setOpacity(orb_alpha)
+                    target_r = QRectF(anchor_x - orb_draw_sz / 2.0, anchor_y - orb_draw_sz / 2.0, orb_draw_sz, orb_draw_sz)
+                    p.drawPixmap(target_r, self._orb_pm, QRectF(0, 0, self._orb_pm.width(), self._orb_pm.height()))
+                    p.restore()
+        else:
+            bar_base, bar_aura = self._get_panel_pms(BAR_W, BAR_H, 0)
+            p.drawPixmap(0, BAR_Y - PAD, bar_base)
+            p.setOpacity(breath)
+            p.drawPixmap(0, BAR_Y - PAD, bar_aura)
+            p.setOpacity(1.0)
+
+        # ── 2. Separated Floating Drawer + Seamless Pointer Tail ("甩鼻涕" Elastic Launch!) ──
+        if self._drawer_anim_active and self._drawer_snapshot is not None:
+            # Elastic liquid whip curve anchored right above the clicked ☑ / 💬 icon!
+            u = self._drawer_anim_prog
+            tx = self._tail_x
+            anchor_x = PAD + tx
+            dy = self._drawer_top_y()
+            anchor_y = dy + self.drawer_h + TAIL_H
+
+            # Height shoots up fast, width blooms slightly after -> authentic "甩上去、从小到大" feel!
+            u_raw = max(0.0, u)
+            if self._drawer_anim_closing:
+                # Suck right back into the icon cleanly
+                sy = max(0.02, u_raw ** 0.85)
+                sx = max(0.02, u_raw ** 1.15)
+                skew = (1.0 - min(1.0, u_raw)) * 0.08 * (1.0 if tx < DRAWER_W / 2 else -1.0)
+                alpha = max(0.0, min(1.0, u_raw * 1.6))
+            else:
+                # Elastic whip upward (u comes from OutBack, can overshoot ~1.07!)
+                sy = max(0.04, u_raw)
+                # Horizontal lags slightly behind vertical for stretchy jelly feel
+                sx_base = 1.0 - (1.0 - min(1.0, u_raw * 0.92)) ** 2.4
+                sx_over = max(0.0, (u_raw - 1.0) * 0.65)
+                sx = max(0.06, sx_base + sx_over)
+                decay = math.sin(min(1.0, u_raw) * math.pi)
+                skew = decay * 0.075 * (1.0 if tx < DRAWER_W / 2 else -1.0)
+                alpha = max(0.0, min(1.0, u_raw * 2.2))
+
+            p.save()
+            p.translate(anchor_x, anchor_y)
+            p.shear(skew, 0.0)
+            p.scale(sx, sy)
+            p.translate(-anchor_x, -anchor_y)
+            p.setOpacity(alpha)
+
+            d_base, d_aura = self._get_panel_pms(DRAWER_W, self.drawer_h, int(round(tx)))
+            p.drawPixmap(0, dy - PAD, d_base)
+            p.setOpacity(alpha * breath)
+            p.drawPixmap(0, dy - PAD, d_aura)
+            p.setOpacity(alpha)
+            p.drawPixmap(PAD, dy, self._drawer_snapshot)
+            p.restore()
+
+        elif self.state == "drawer":
+            dy = self._drawer_top_y()
+            d_base, d_aura = self._get_panel_pms(DRAWER_W, self.drawer_h, int(round(self._tail_x)))
+            p.drawPixmap(0, dy - PAD, d_base)
+            p.setOpacity(breath)
+            p.drawPixmap(0, dy - PAD, d_aura)
+            p.setOpacity(1.0)
+
+    # ── Native Dragging (Single OS Window = 120Hz Zero-Lag!) ──
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            pos = e.position().toPoint()
+            in_bar = self.bar_widget.geometry().contains(pos)
+            in_head = self.drawer_widget.isVisible() and QRect(PAD, self._drawer_top_y(), DRAWER_W, 42).contains(pos)
+            if in_bar or in_head:
+                self._drag_offset = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_offset is not None and (e.buttons() & Qt.MouseButton.LeftButton):
+            self.move(e.globalPosition().toPoint() - self._drag_offset)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._drag_offset = None
+        super().mouseReleaseEvent(e)
+
+    def _logo_center_x(self) -> float:
+        if self.logo_btn.width() > 0 and self.logo_btn.x() > 0:
+            return float(self.logo_btn.x() + self.logo_btn.width() / 2.0)
+        return 68.0
+
+    def _get_orb_pixmap(self) -> QPixmap:
+        badge = int(self.badge_lbl.text()) if self.badge_lbl.isVisible() and self.badge_lbl.text().isdigit() else 0
+        if self._orb_pm is None or self._orb_badge_cached != badge:
+            self._orb_badge_cached = badge
+            img = render_orb_rgba(size=96, badge_count=badge, glow_phase=0.65)
+            self._orb_pm = _pil_to_qpixmap(img)
+        return self._orb_pm
+
+    def _grab_bar_snapshot(self) -> QPixmap:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        pm = QPixmap(QSize(BAR_W, BAR_H) * dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(dpr)
+        was_vis = self.bar_widget.isVisible()
+        self.bar_widget.show()
+        if self.bar_widget.layout():
+            self.bar_widget.layout().activate()
+        self._place_badge()
+        self.bar_widget.render(pm, flags=QWidget.RenderFlag.DrawChildren)
+        if not was_vis:
+            self.bar_widget.hide()
+        return pm
+
+    # ── Orb ↔ Bar ↔ Drawer Whip Animations ──
+    def _on_orb_clicked(self, ox: int, oy: int):
+        self._open_from_orb(ox, oy, open_setup=not self.cfg.get("configured"))
+
+    def _open_from_orb(self, ox: int, oy: int, open_setup: bool = False):
+        if self._bar_anim_active or self.state != "orb":
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        orb_log_x = ox / dpr
+        orb_log_y = oy / dpr
+        orb_log_half = (96.0 / dpr) / 2.0
+        orb_cx = orb_log_x + orb_log_half
+        orb_cy = orb_log_y + orb_log_half
+
+        self._drawer_anim_active = False
+        self._drawer_anim_closing = False
+        self._position_widgets()
+        self._bar_snapshot = self._grab_bar_snapshot()
+        self._get_orb_pixmap()
+
+        logo_cx = PAD + self._logo_center_x()
+        screen_obj = QApplication.screenAt(QPoint(int(round(orb_cx)), int(round(orb_cy)))) or QApplication.primaryScreen()
+        scr = screen_obj.availableGeometry()
+        min_wx = scr.left() + 8 - PAD
+        max_wx = scr.right() - PAD - BAR_W - 8
+        win_x = int(round(max(min_wx, min(orb_cx - logo_cx, max_wx))))
+        min_wy = scr.top() + 8 - BAR_Y
+        max_wy = scr.bottom() - BAR_Y - BAR_H - 8
+        win_y = int(round(max(min_wy, min(orb_cy - (BAR_Y + BAR_H / 2.0), max_wy))))
+        self.move(win_x, win_y)
+
+        self.state = "bar"
+        self.drawer_widget.hide()
+        self.bar_widget.hide()
+        self._bar_anim_active = True
+        self._bar_anim_closing = False
+        self._bar_anim_prog = 0.0
+        self.show()
+        self.raise_()
+        if not self._exclude_ok:
+            self._exclude_ok = _exclude_from_capture(self)
+        # Paint frame 0 directly (NO re-entrant processEvents!), then hide Orb asynchronously via WM_WAKE (<1ms)
+        self.repaint()
+        if hasattr(self, "orb") and self.orb:
+            self.orb.hide()
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(420)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.Linear))  # per-stage curves handled inside paintEvent!
+
+        def _upd(val):
+            self._bar_anim_prog = float(val)
+            self.update()
+
+        def _done():
+            self._bar_anim_active = False
+            self._bar_anim_prog = 1.0
+            self._bar_snapshot = None
+            self.bar_widget.show()
+            self._place_badge()
+            if self.strip_visible:
+                self.strip_widget.show()
+            self.update()
+            if open_setup:
+                self.open_setup_modal(True)
+
+        anim.valueChanged.connect(_upd)
+        anim.finished.connect(_done)
+        self._bar_anim = anim
+        anim.start()
+
+    def collapse_to_orb(self):
+        if self.state == "drawer":
+            self._collapse_drawer_then(self._do_collapse_to_orb)
+        else:
+            self._do_collapse_to_orb()
+
+    def _do_collapse_to_orb(self):
+        # Grab crisp snapshot of current bar BEFORE hiding live widgets so components retract smoothly inside!
+        self._bar_snapshot = self._grab_bar_snapshot()
+        self._get_orb_pixmap()
+        self.strip_widget.hide()
+        self.bar_widget.hide()
+        self._bar_anim_active = True
+        self._bar_anim_closing = True
+        self._bar_anim_prog = 1.0
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(340)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.Linear))  # exact symmetric reverse staging!
+
+        def _upd(val):
+            self._bar_anim_prog = float(val)
+            self.update()
+
+        def _done():
+            self._bar_anim_active = False
+            self._bar_snapshot = None
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            logo_cx = PAD + self._logo_center_x()
+            orb_half = (96.0 / dpr) / 2.0
+            ox = int(round((self.x() + logo_cx - orb_half) * dpr))
+            oy = int(round((self.y() + BAR_Y + BAR_H / 2.0 - orb_half) * dpr))
+            if self.orb:
+                self.orb.show_at(ox, oy)
+            self.state = "orb"
+            self.hide()
+
+        anim.valueChanged.connect(_upd)
+        anim.finished.connect(_done)
+        self._bar_anim = anim
+        anim.start()
+
+    def toggle_drawer(self, mode: str):
+        if self.state == "drawer" and self.drawer_mode == mode:
+            self.collapse_drawer()
+            return
+        self._update_mode_buttons(mode)
+        target_tx = self._btn_center_x(mode)
+
+        if self.state == "drawer":
+            # Already open: smoothly glide tail + subtle elastic micro-hop while switching content!
+            self.drawer_mode = mode
+            self._render_drawer()
+            self._animate_tail_to(target_tx)
+            return
+
+        # Closed -> Open: "甩鼻涕一样甩上去，从小到大！"
+        # If capsule bar sits very near the top edge of the screen, gently ensure drawer fits on-screen
+        scr = (QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()).availableGeometry()
+        dt_global = self.y() + self._drawer_top_y()
+        if dt_global < scr.top() + 8:
+            self.move(self.x(), self.y() + (scr.top() + 8 - dt_global))
+
+        self.drawer_mode = mode
+        self._tail_x = target_tx
+        self._tail_target_x = target_tx
+        self._drawer_snapshot = None
+        self._position_widgets()
+        self._render_drawer()
+        # Activate layouts directly (NO re-entrant QApplication.processEvents() inside Qt slot!)
+        if self.scroll_inner.layout():
+            self.scroll_inner.layout().activate()
+        if self.drawer_widget.layout():
+            self.drawer_widget.layout().activate()
+
+        # Pre-warm pixmap and capture crisp snapshot of drawer content
+        self._get_panel_pms(DRAWER_W, self.drawer_h, int(round(target_tx)))
+        self._drawer_snapshot = self._grab_drawer_snapshot()
+        self.drawer_widget.hide()
+
+        self.state = "drawer"
+        self._drawer_anim_active = True
+        self._drawer_anim_closing = False
+        self._drawer_anim_prog = 0.03
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(320)
+        anim.setStartValue(0.03)
+        anim.setEndValue(1.0)
+        curve = QEasingCurve(QEasingCurve.Type.OutBack)
+        curve.setOvershoot(1.42)
+        anim.setEasingCurve(curve)
+
+        def _upd(val):
+            self._drawer_anim_prog = float(val)
+            self.update()
+
+        def _done():
+            self._drawer_anim_active = False
+            self._drawer_anim_prog = 1.0
+            self.drawer_widget.show()
+            if self.drawer_mode == "chat":
+                self._scroll_to_bottom()
+            self.update()
+
+        anim.valueChanged.connect(_upd)
+        anim.finished.connect(_done)
+        self._drawer_anim = anim
+        anim.start()
+
+    def collapse_drawer(self):
+        self._collapse_drawer_then(None)
+
+    def _collapse_drawer_then(self, after_cb):
+        if self.state != "drawer":
+            if after_cb:
+                after_cb()
+            return
+        self._update_mode_buttons(None)
+        self._drawer_snapshot = self._grab_drawer_snapshot()
+        self.drawer_widget.hide()
+        self._drawer_anim_active = True
+        self._drawer_anim_closing = True
+        self._drawer_anim_prog = 1.0
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(220)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.02)
+        curve = QEasingCurve(QEasingCurve.Type.InBack)
+        curve.setOvershoot(1.15)
+        anim.setEasingCurve(curve)
+
+        def _upd(val):
+            self._drawer_anim_prog = float(val)
+            self.update()
+
+        def _done():
+            self._drawer_anim_active = False
+            self._drawer_snapshot = None
+            self.drawer_mode = None
+            self.state = "bar"
+            self.update()
+            if after_cb:
+                after_cb()
+
+        anim.valueChanged.connect(_upd)
+        anim.finished.connect(_done)
+        self._drawer_anim = anim
+        anim.start()
+
+    def _animate_tail_to(self, target_tx: float):
+        start_tx = self._tail_x
+        self._tail_target_x = target_tx
+        # Pre-warm end frame
+        self._get_panel_pms(DRAWER_W, self.drawer_h, int(round(target_tx)))
+        anim = QVariantAnimation(self)
+        anim.setDuration(170)
+        anim.setStartValue(start_tx)
+        anim.setEndValue(target_tx)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _upd(val):
+            self._tail_x = float(val)
+            self.update()
+
+        anim.valueChanged.connect(_upd)
+        self._tail_anim = anim
+        anim.start()
+
+    def _grab_drawer_snapshot(self) -> QPixmap:
+        pm = QPixmap(QSize(DRAWER_W, self.drawer_h) * self._dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(self._dpr)
+        was_vis = self.drawer_widget.isVisible()
+        self.drawer_widget.show()
+        self.drawer_widget.render(pm, flags=QWidget.RenderFlag.DrawChildren)
+        if not was_vis:
+            self.drawer_widget.hide()
+        return pm
+
+    def _update_mode_buttons(self, mode):
+        self.btn_tasks.setChecked(mode == "tasks")
+        self.btn_chat.setChecked(mode == "chat")
+        self._style_sq_btn(self.btn_tasks, mode == "tasks")
+        self._style_sq_btn(self.btn_chat, mode == "chat")
+        self.btn_tasks.setIcon(_make_svg_icon("tasks", "#7ee8fa" if mode == "tasks" else "#9ec4d8", 16))
+        self.btn_chat.setIcon(_make_svg_icon("chat", "#7ee8fa" if mode == "chat" else "#9ec4d8", 16))
+
+    def _toggle_tall(self):
+        self.drawer_tall = not self.drawer_tall
+        self.tall_btn.setText("矮" if self.drawer_tall else "高")
+        self.drawer_h = DRAWER_H_TALL if self.drawer_tall else DRAWER_H_NORMAL
+        self._position_widgets()
+        self.update()
+
+    # ── Render Drawer Contents ──
+    def _clear_layout_recursive(self, lay):
+        if lay is None:
+            return
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            else:
+                sub = item.layout()
+                if sub is not None:
+                    self._clear_layout_recursive(sub)
+                    sub.deleteLater()
+
+    def _clear_body(self):
+        self._clear_layout_recursive(self.body_lay)
+
+    def _clear_foot(self):
+        self._clear_layout_recursive(self.foot_lay)
+
+    def _render_drawer(self):
+        try:
+            self._clear_body()
+            self._clear_foot()
+
+            if self.drawer_mode == "tasks":
+                self.tabs_wrap.show()
+                self.my_exp_btn.hide()
+                self.clear_chat_btn.hide()
+                self.filter_wrap.setVisible(self.task_subtab == "tasks")
+                self.drawer_title_lbl.setText("Autonomous Agent Tasks")
+                if self.task_subtab == "tasks":
+                    self._render_tasks_list()
+                else:
+                    self._render_reminders_list()
+            elif self.drawer_mode == "chat":
+                self.tabs_wrap.hide()
+                self.filter_wrap.hide()
+                self.my_exp_btn.show()
+                self.clear_chat_btn.show()
+                self.drawer_title_lbl.setText(f"AI Copilot · {self.cfg.get('platform', 'SHEIN')}")
+                self._render_chat_list()
+        except Exception:
+            try:
+                with open(APP_DIR / "client_debug.log", "a", encoding="utf-8") as lf:
+                    lf.write("[_render_drawer] " + traceback.format_exc() + "\n")
+            except Exception:
+                pass
+
+    def _render_tasks_list(self):
+        plat = (self.cfg.get("platform") or "").upper()
+        shown = []
+        for t in self.cached_tasks:
+            if self.task_filter == "todo" and t.get("status") not in ("pending", "accepted", "in_progress"):
+                continue
+            if self.task_filter == "plat" and (t.get("platform") or "").upper() != plat:
+                continue
+            shown.append(t)
+
+        if not shown:
+            empty = QLabel("当前筛选暂无任务")
+            empty.setStyleSheet("color:#8ea3b5; padding:16px;")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.body_lay.addWidget(empty)
+        else:
+            prio_col = {"P0": "#fb7185", "P1": "#fbbf24", "P2": "#67e8f9"}
+            for t in shown:
+                card = QFrame()
+                card.setObjectName("taskCard")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(11, 8, 11, 8)
+                cl.setSpacing(4)
+
+                top = QHBoxLayout()
+                top.setSpacing(6)
+                pc = prio_col.get(t.get("priority", "P1"), "#67e8f9")
+                title = QLabel(f'<span style="color:{pc};font-weight:700;">[{t.get("priority","P1")}]</span> <b>{self._esc(t.get("title",""))}</b>')
+                title.setWordWrap(True)
+                title.setStyleSheet("font-size:12px; color:#ebf3f9; background:transparent; border:none;")
+                top.addWidget(title, 1)
+
+                st = t.get("status")
+                tid = t["id"]
+                if st == "pending":
+                    b_acc = QPushButton("Accept")
+                    b_acc.setObjectName("acceptBtn")
+                    b_acc.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_acc.clicked.connect(lambda _, i=tid: self._set_task_status(i, "accepted"))
+                    b_dec = QPushButton("Decline")
+                    b_dec.setObjectName("declineBtn")
+                    b_dec.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_dec.clicked.connect(lambda _, i=tid: self._decline_task(i))
+                    top.addWidget(b_acc)
+                    top.addWidget(b_dec)
+                elif st in ("accepted", "in_progress"):
+                    b_done = QPushButton("✓ 完成")
+                    b_done.setObjectName("cyanBtn")
+                    b_done.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_done.clicked.connect(lambda _, i=tid: self._complete_task(i))
+                    top.addWidget(b_done)
+                elif st == "done":
+                    lbl_ok = QLabel("✅ 已完成")
+                    lbl_ok.setStyleSheet("color:#6ee7b7; font-size:11px; font-weight:700; border:none; background:transparent;")
+                    b_rev = QPushButton("14天复盘")
+                    b_rev.setObjectName("ghostBtn")
+                    b_rev.clicked.connect(lambda _, tt=t: self._review_14d(tt))
+                    top.addWidget(lbl_ok)
+                    top.addWidget(b_rev)
+                elif st == "declined":
+                    lbl_no = QLabel("已拒")
+                    lbl_no.setStyleSheet("color:#fda4af; font-size:11px; border:none; background:transparent;")
+                    top.addWidget(lbl_no)
+
+                b_cp = QPushButton("复制")
+                b_cp.setObjectName("ghostBtn")
+                b_cp.clicked.connect(lambda _, tt=t: self._copy_task(tt))
+                top.addWidget(b_cp)
+                cl.addLayout(top)
+
+                meta_lines = []
+                if t.get("store_name"):
+                    meta_lines.append(f'<span style="color:#7ee8fa;"><b>平台/店铺：</b>{self._esc(t.get("platform"))} · {self._esc(t.get("store_name"))}</span>')
+                for k, label in [("mechanism", "手段"), ("rule_redline", "红线"), ("exec_window", "时间"), ("backend_path", "路径"), ("acceptance", "验收")]:
+                    if t.get(k):
+                        meta_lines.append(f'<b>{label}：</b>{self._esc(t.get(k))}')
+                if t.get("result_note"):
+                    meta_lines.append(f'<span style="color:#6ee7b7;"><b>完成说明：</b>{self._esc(t.get("result_note"))}</span>')
+                if meta_lines:
+                    ml = QLabel("<br/>".join(meta_lines))
+                    ml.setWordWrap(True)
+                    ml.setStyleSheet("color:#9cb0c1; font-size:11px; line-height:1.4; border:none; background:transparent;")
+                    cl.addWidget(ml)
+
+                atts = t.get("attachments") or []
+                if atts:
+                    ar = QHBoxLayout()
+                    ar.setSpacing(6)
+                    for idx, a in enumerate(atts):
+                        is_csv = bool(re.search(r"\.csv($|\?)", str(a), re.I))
+                        if not is_csv:
+                            tbtn = self._make_thumb_widget(str(a), 54)
+                            if tbtn is not None:
+                                ar.addWidget(tbtn)
+                        ba = QPushButton(f"{'📄 CSV表' if is_csv else '📎 成品图'}{idx+1}")
+                        ba.setObjectName("attBtn")
+                        ba.setCursor(Qt.CursorShape.PointingHandCursor)
+                        ba.clicked.connect(lambda _, p=a: self._open_asset(p, select=False))
+                        bd = QPushButton("📂 目录")
+                        bd.setObjectName("ghostBtn")
+                        bd.setCursor(Qt.CursorShape.PointingHandCursor)
+                        bd.clicked.connect(lambda _, p=a: self._open_asset(p, select=True))
+                        ar.addWidget(ba)
+                        ar.addWidget(bd)
+                    ar.addStretch()
+                    cl.addLayout(ar)
+                self.body_lay.addWidget(card)
+
+        self.body_lay.addStretch()
+        self.man_inp = QLineEdit()
+        self.man_inp.setPlaceholderText("+ 人工补充今日任务（如：联系买手推3条链接）")
+        self.man_inp.returnPressed.connect(self._add_manual_task)
+        b_add = QPushButton("添加")
+        b_add.setObjectName("cyanBtn")
+        b_add.clicked.connect(self._add_manual_task)
+        self.foot_lay.addWidget(self.man_inp, 1)
+        self.foot_lay.addWidget(b_add)
+
+    def _render_reminders_list(self):
+        if not self.cached_rems:
+            empty = QLabel("暂无定时提醒")
+            empty.setStyleSheet("color:#8ea3b5; padding:16px;")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.body_lay.addWidget(empty)
+        else:
+            for r in self.cached_rems:
+                due = r.get("status") == "triggered"
+                card = QFrame()
+                card.setObjectName("taskCardDue" if due else "taskCard")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(11, 8, 11, 8)
+                cl.setSpacing(3)
+                top = QHBoxLayout()
+                prefix = "🔔 [已到期] " if due else "⏰ "
+                lbl = QLabel(f'<b>{prefix}{self._esc(r.get("remind_at",""))} · {self._esc(r.get("title",""))}</b>')
+                lbl.setWordWrap(True)
+                lbl.setStyleSheet("font-size:12px; color:#f0f7fc; border:none; background:transparent;")
+                top.addWidget(lbl, 1)
+                rid = r["id"]
+                if r.get("status") in ("scheduled", "triggered"):
+                    b_cv = QPushButton("转今日任务")
+                    b_cv.setObjectName("acceptBtn")
+                    b_cv.clicked.connect(lambda _, i=rid: self._convert_rem(i))
+                    top.addWidget(b_cv)
+                if due:
+                    b_dm = QPushButton("知道了")
+                    b_dm.setObjectName("ghostBtn")
+                    b_dm.clicked.connect(lambda _, i=rid: self._dismiss_rem(i))
+                    top.addWidget(b_dm)
+                elif r.get("status") == "converted_to_task":
+                    s_lbl = QLabel("已转")
+                    s_lbl.setStyleSheet("color:#8ea3b5; font-size:11px; border:none; background:transparent;")
+                    top.addWidget(s_lbl)
+                cl.addLayout(top)
+                if r.get("detail"):
+                    det = QLabel(self._esc(r["detail"]))
+                    det.setWordWrap(True)
+                    det.setStyleSheet("color:#9cb0c1; font-size:11px; border:none; background:transparent;")
+                    cl.addWidget(det)
+                self.body_lay.addWidget(card)
+        self.body_lay.addStretch()
+
+        self.rem_inp = QLineEdit()
+        self.rem_inp.setPlaceholderText("+ 新增未来定时提醒...")
+        self.rem_inp.returnPressed.connect(self._add_manual_rem)
+        b_add = QPushButton("设为提醒")
+        b_add.setObjectName("acceptBtn")
+        b_add.clicked.connect(self._add_manual_rem)
+        self.foot_lay.addWidget(self.rem_inp, 1)
+        self.foot_lay.addWidget(b_add)
+
+    def _render_chat_list(self):
+        for m in self.chat_msgs:
+            is_user = m.get("role") == "user"
+            row = QHBoxLayout()
+            bubble = QFrame()
+            bubble.setObjectName("msgUser" if is_user else "msgAi")
+            bubble.setMaximumWidth(610)
+            bl = QVBoxLayout(bubble)
+            bl.setContentsMargins(10, 7, 10, 7)
+            bl.setSpacing(5)
+            txt = QLabel(_fmt_md(m.get("text", "")))
+            txt.setWordWrap(True)
+            txt.setMaximumWidth(560)
+            txt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            txt.setStyleSheet("font-size:12px; color:#eaf2f8; border:none; background:transparent;")
+            # Prevent short multi-char messages from squishing into overly narrow wrapped columns
+            plain_len = len(str(m.get("text", "")).replace("\n", " "))
+            if 18 <= plain_len <= 120:
+                txt.setMinimumWidth(min(420, max(220, int(plain_len * 7.2))))
+            bl.addWidget(txt)
+            if m.get("imgUrl"):
+                tbtn = self._make_thumb_widget(str(m["imgUrl"]), 116)
+                if tbtn is not None:
+                    bl.addWidget(tbtn, alignment=Qt.AlignmentFlag.AlignLeft)
+                ir = QHBoxLayout()
+                ba = QPushButton("📎 打开成品图")
+                ba.setObjectName("attBtn")
+                ba.clicked.connect(lambda _, p=m["imgUrl"]: self._open_asset(p, select=False))
+                bd = QPushButton("📂 打开目录")
+                bd.setObjectName("ghostBtn")
+                bd.clicked.connect(lambda _, p=m["imgUrl"]: self._open_asset(p, select=True))
+                ir.addWidget(ba)
+                ir.addWidget(bd)
+                ir.addStretch()
+                bl.addLayout(ir)
+            if m.get("exp"):
+                ex_data = m["exp"]
+                ex = QFrame()
+                ex.setObjectName("expNote")
+                el = QHBoxLayout(ex)
+                el.setContentsMargins(7, 4, 7, 4)
+                el.setSpacing(6)
+                kind_lbl = "📌 硬经验已入个人库" if ex_data.get("exp_kind") == "hard" else "✨ 软经验已提炼"
+                conf_s = f" ⚠️冲突：{ex_data['conflict_note']}" if ex_data.get("conflict_note") else ""
+                e_lbl = QLabel(f'{kind_lbl}：[{self._esc(ex_data.get("platform",""))}] {self._esc(ex_data.get("rule_text",""))}{self._esc(conf_s)}')
+                e_lbl.setWordWrap(True)
+                e_lbl.setStyleSheet("color:#fde047; font-size:11px; border:none; background:transparent;")
+                el.addWidget(e_lbl, 1)
+                if ex_data.get("id") and (ex_data.get("scope") or "personal") == "personal" and not ex_data.get("_revoked"):
+                    b_rev = QPushButton("✕ 撤销")
+                    b_rev.setObjectName("ghostBtn")
+                    b_rev.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_rev.clicked.connect(lambda _, eid=ex_data["id"], msg_ref=m: self._revoke_exp(eid, msg_ref))
+                    el.addWidget(b_rev)
+                bl.addWidget(ex)
+
+            if is_user:
+                row.addStretch()
+                row.addWidget(bubble)
+            else:
+                row.addWidget(bubble)
+                row.addStretch()
+            self.body_lay.addLayout(row)
+        self.body_lay.addStretch()
+
+        lbl_img = QLabel("🎨 生图模型：")
+        lbl_img.setStyleSheet("color:#8ea3b5; font-size:11px;")
+        self.foot_lay.addWidget(lbl_img)
+        img_cb = QComboBox()
+        img_cb.setMinimumWidth(190)
+        if self.img_models:
+            for im in self.img_models:
+                img_cb.addItem(im["name"], im["id"])
+            idx = img_cb.findData(self.selected_img_model_id)
+            if idx >= 0:
+                img_cb.setCurrentIndex(idx)
+        else:
+            img_cb.addItem("未配置生图模型", None)
+        img_cb.currentIndexChanged.connect(lambda _: self._on_img_model_changed(img_cb.currentData()))
+        self.foot_lay.addWidget(img_cb)
+        self.foot_lay.addStretch()
+        QTimer.singleShot(20, self._scroll_to_bottom)
+
+    def _scroll_to_bottom(self):
+        sb = self.scroll.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    # ── Actions / Helpers ──
+    def _esc(self, s) -> str:
+        return str(s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    def _headers(self):
+        return {"X-Access-Code": self.cfg["access_code"]} if self.cfg.get("access_code") else {}
+
+    def _set_subtab(self, sub: str):
+        self.task_subtab = sub
+        self.tab_tasks.setChecked(sub == "tasks")
+        self.tab_rems.setChecked(sub == "reminders")
+        self._render_drawer()
+
+    def _set_filter(self, key: str):
+        self.task_filter = key
+        for k, b in self.fp_btns.items():
+            b.setChecked(k == key)
+        self._render_drawer()
+
+    def _load_chat_history(self) -> list:
+        default = [{"role": "ai", "text": "已连接 NAS（零本地 Key）。点「▶ 巡检」扫描当前店铺，输入 `@经验 内容` 可直接写入硬经验，或正常对话自动提炼软经验。"}]
+        try:
+            if CHAT_HISTORY_PATH.exists():
+                data = json.loads(CHAT_HISTORY_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, list) and data:
+                    return data[-40:]
+        except Exception:
+            pass
+        return default
+
+    def _save_chat_history(self):
+        try:
+            CHAT_HISTORY_PATH.write_text(json.dumps(self.chat_msgs[-40:], ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _clear_chat(self):
+        self.chat_msgs = [{"role": "ai", "text": f"已开启新对话（当前平台：{self.cfg.get('platform','SHEIN')}）。输入 `@经验 内容` 可直接写入硬经验。"}]
+        self.pending_img_b64 = None
+        self.pending_img_name = ""
+        self._save_chat_history()
+        self._render_drawer()
+
+    def _make_thumb_widget(self, asset_key: str, box_size: int = 96):
+        """Show cached rounded thumbnail immediately, or fetch asynchronously without blocking UI."""
+        if asset_key in self._thumb_cache:
+            pm = self._thumb_cache[asset_key]
+            btn = QPushButton()
+            btn.setFixedSize(box_size, box_size)
+            btn.setIcon(QIcon(pm))
+            btn.setIconSize(QSize(box_size - 4, box_size - 4))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("点击查看大图")
+            btn.setStyleSheet("QPushButton { background:#0e1720; border:1px solid rgba(78,204,230,0.40); border-radius:6px; padding:2px; } QPushButton:hover { border-color:#7ee8fa; }")
+            btn.clicked.connect(lambda _, p=asset_key: self._open_asset(p, select=False))
+            return btn
+        if asset_key not in self._thumb_fetching:
+            self._thumb_fetching.add(asset_key)
+
+            def _fetch(k=asset_key):
+                p = self._download_asset(k)
+                if p and p.exists():
+                    self.sig.thumb_ready.emit(k, str(p))
+
+            threading.Thread(target=_fetch, daemon=True).start()
+        return None
+
+    def _on_thumb_ready(self, asset_key: str, local_path: str):
+        pm = QPixmap(local_path)
+        if not pm.isNull():
+            self._thumb_cache[asset_key] = pm.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            if self.state == "drawer" and not self._drawer_anim_active and not self._bar_anim_active:
+                self._render_drawer()
+
+    def _revoke_exp(self, eid: int, msg_ref: dict):
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    r = c.delete(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/experiences/mine/{eid}",
+                        params={"operator": self.cfg["operator"]},
+                        headers=self._headers(),
+                    )
+                if r.status_code == 200:
+                    self.sig.toast_sig.emit("🗑️ 已撤销该条个人经验", 2500)
+                else:
+                    self.sig.toast_sig.emit("⚠️ 无法撤销（仅本人个人经验可撤销）", 2800)
+            except Exception as e:
+                self.sig.toast_sig.emit(f"⚠️ 撤销失败：{e}", 2800)
+
+        if msg_ref and msg_ref.get("exp"):
+            msg_ref["exp"]["_revoked"] = True
+            msg_ref["exp"]["rule_text"] = "[已撤销] " + msg_ref["exp"].get("rule_text", "")
+            self._save_chat_history()
+            if self.state == "drawer" and self.drawer_mode == "chat":
+                self._render_drawer()
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _open_my_exps(self):
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    r = c.get(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/experiences/mine",
+                        params={"operator": self.cfg["operator"], "platform": self.cfg["platform"]},
+                        headers=self._headers(),
+                    )
+                if r.status_code == 200:
+                    self.sig.my_exps_ready.emit(r.json().get("experiences") or [])
+            except Exception:
+                self.sig.toast_sig.emit("⚠️ 拉取经验库失败", 2500)
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _show_my_exps_dialog(self, exps: list):
+        dlg = DarkDialog(
+            self,
+            f"📚 生效经验库 ({self.cfg.get('platform','SHEIN')})",
+            "个人经验可直接删除；公司共享红线由老板维护。聊天框输入 `@经验 内容` 可直接写入硬经验。",
+            ok_text="关闭",
+            allow_cancel=False,
+        )
+        dlg.setFixedWidth(520)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFixedHeight(280)
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(2, 2, 2, 2)
+        bl.setSpacing(6)
+        if not exps:
+            bl.addWidget(QLabel("当前平台暂无生效经验"))
+        for e in exps:
+            row = QFrame()
+            row.setObjectName("taskCard")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(9, 6, 9, 6)
+            sc_tag = "🏢公司" if (e.get("scope") or "company") == "company" else "👤个人"
+            kd_tag = "📌硬" if (e.get("exp_kind") or "soft") == "hard" else "✨软"
+            lbl = QLabel(f"<b>[{sc_tag}·{kd_tag}·{self._esc(e.get('platform',''))}]</b> {self._esc(e.get('rule_text',''))}")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("font-size:11.5px; color:#eaf2f8; border:none; background:transparent;")
+            rl.addWidget(lbl, 1)
+            if (e.get("scope") or "company") == "personal" and e.get("source_operator") == self.cfg.get("operator"):
+                b_del = QPushButton("删除")
+                b_del.setObjectName("declineBtn")
+                def _rm(_, eid=e["id"], card=row):
+                    card.hide()
+                    self._revoke_exp(eid, {})
+                b_del.clicked.connect(_rm)
+                rl.addWidget(b_del)
+            bl.addWidget(row)
+        bl.addStretch()
+        sc.setWidget(box)
+        dlg.content_lay.addWidget(sc)
+        dlg.exec()
+
+    def _refresh_conn_dot(self):
+        col = "#f43f5e" if self._auth_error else ("#22c55e" if self._online else "#64748b")
+        self.conn_dot.setStyleSheet(f"QPushButton {{ background:{col}; border:none; border-radius:4px; }}")
+        st = "已连接 NAS" if self._online else ("接入码错误" if self._auth_error else "未连接 NAS")
+        self.conn_dot.setToolTip(f"{st} · {self.cfg.get('operator','')} · {self.cfg.get('nas_url','')}（点击配置）")
+
+    def _fill_platforms(self):
+        plats = self.cfg.get("cached_platforms") or DEFAULT_PLATFORMS
+        cur = self.cfg.get("platform") or plats[0]
+        self.plat_cb.blockSignals(True)
+        self.plat_cb.clear()
+        self.plat_cb.addItems(plats)
+        if cur in plats:
+            self.plat_cb.setCurrentText(cur)
+        self.plat_cb.blockSignals(False)
+
+    def _on_platform_changed(self, val: str):
+        if not val or val == self.cfg.get("platform"):
+            return
+        self.cfg["platform"] = val
+        save_config(self.cfg)
+        self._sync_nas_async()
+        if self.drawer_mode == "chat":
+            self._render_drawer()
+
+    def show_toast(self, msg: str, ms: int = 3000):
+        self.toast_lbl.setText(msg)
+        self.toast_lbl.adjustSize()
+        tx = PAD + (BAR_W - self.toast_lbl.width()) // 2
+        ty = max(6, (self._drawer_top_y() if self.state == "drawer" else BAR_Y) - 34)
+        self.toast_lbl.move(tx, ty)
+        self.toast_lbl.show()
+        self.toast_lbl.raise_()
+        self._toast_timer.start(ms)
+
+    def _clear_toast(self):
+        self.toast_lbl.hide()
+
+    def open_setup_modal(self, forced: bool = False):
+        dlg = DarkDialog(
+            self,
+            "⚙️ 连接公司 NAS 服务器",
+            "无需填写店铺名（巡检时自动从各平台后台识别）。每台电脑自动生成唯一设备 ID。",
+            ok_text="连接并保存",
+            allow_cancel=not forced,
+        )
+        i_nas = QLineEdit(self.cfg.get("nas_url") or "http://192.168.1.100:8088")
+        i_nas.setPlaceholderText("NAS 地址，如 http://192.168.1.100:8088")
+        i_code = QLineEdit(self.cfg.get("access_code") or "")
+        i_code.setPlaceholderText("终端接入码（老板未设置可留空）")
+        i_name = QLineEdit(self.cfg.get("operator") or "")
+        i_name.setPlaceholderText("你的姓名（如：小王）")
+
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(6)
+        hk_lbl = QLabel("急停热键：")
+        hk_lbl.setStyleSheet("color:#94a3b8; font-size:12px; background:transparent; border:none;")
+        i_hk = QComboBox()
+        i_hk.setEditable(True)
+        i_hk.setMinimumHeight(32)
+        presets = ["Ctrl+Alt+S", "F8", "F9", "Ctrl+Shift+Q", "Ctrl+Shift+X", "Pause"]
+        cur_hk = (self.cfg.get("stop_hotkey") or "Ctrl+Alt+S").strip()
+        if cur_hk and cur_hk not in presets:
+            presets.insert(0, cur_hk)
+        i_hk.addItems(presets)
+        i_hk.setCurrentText(cur_hk)
+        i_hk.setToolTip("巡检中无需抢鼠标，直接按此全局快捷键即可急停（可下拉选或手填如 F10、Ctrl+Alt+X）")
+        hk_row.addWidget(hk_lbl)
+        hk_row.addWidget(i_hk, 1)
+
+        dlg.content_lay.addWidget(i_nas)
+        dlg.content_lay.addWidget(i_code)
+        dlg.content_lay.addWidget(i_name)
+        dlg.content_lay.addLayout(hk_row)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            nas = i_nas.text().strip().rstrip("/")
+            if nas and not nas.startswith(("http://", "https://")):
+                nas = "http://" + nas
+            name = i_name.text().strip()
+            new_hk = i_hk.currentText().strip() or "Ctrl+Alt+S"
+            if not nas or not name:
+                self.show_toast("⚠️ 请填写 NAS 地址和你的姓名")
+                return
+            if not parse_hotkey_spec(new_hk):
+                self.show_toast(f"⚠️ 急停热键格式无效：{new_hk}（示例：Ctrl+Alt+S、F8、Pause）")
+                return
+            self.cfg["nas_url"] = nas
+            self.cfg["access_code"] = i_code.text().strip()
+            self.cfg["operator"] = name
+            self.cfg["stop_hotkey"] = new_hk
+            self.cfg["configured"] = True
+            save_config(self.cfg)
+            hk_ok = self._apply_stop_hotkey(new_hk, silent=True)
+            self._auth_error = False
+            self._sync_nas_async()
+            self._load_models_async()
+            self._fetch_board_async()
+            if hk_ok:
+                self.show_toast(f"✅ 已保存配置（急停热键：{new_hk}）")
+            else:
+                self.show_toast(f"⚠️ 配置已保存，但热键 {new_hk} 可能被其他软件占用，请换一个")
+
+    def prompt_access_code(self):
+        if self._asking_code:
+            return
+        self._asking_code = True
+        try:
+            dlg = DarkDialog(self, "🔐 需要终端接入码", "老板后台已开启接入码校验，请填写后重连：", ok_text="保存并重连")
+            inp = QLineEdit(self.cfg.get("access_code") or "")
+            inp.setPlaceholderText("如：SKY2026")
+            dlg.content_lay.addWidget(inp)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.cfg["access_code"] = inp.text().strip()
+                save_config(self.cfg)
+                self._auth_error = False
+                self._sync_nas_async()
+                self._load_models_async()
+                self._fetch_board_async()
+        finally:
+            self._asking_code = False
+
+    def _on_image_pasted(self, img: QImage):
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        self.pending_img_b64 = base64.b64encode(bytes(buf.data())).decode("ascii")
+        self.pending_img_name = "剪贴板截图.png"
+        self.show_toast("📷 已附加剪贴板截图（回车发送给 AI）")
+
+    def _pick_chat_image(self):
+        fp, _ = QFileDialog.getOpenFileName(self, "选择截图", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if fp:
+            self.pending_img_b64 = base64.b64encode(Path(fp).read_bytes()).decode("ascii")
+            self.pending_img_name = Path(fp).name
+            self.show_toast(f"📷 已附加图片：{self.pending_img_name}")
+
+    # ── Network Sync (Background Threads) ──
+    def _sync_nas_async(self):
+        if not self.cfg.get("configured"):
+            return
+
+        def _w():
+            try:
+                with httpx.Client(timeout=5.0, trust_env=False) as c:
+                    r = c.post(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/terminals/heartbeat",
+                        headers=self._headers(),
+                        json={
+                            "device_id": self.cfg["device_id"],
+                            "hostname": self.cfg.get("hostname") or socket.gethostname(),
+                            "operator_name": self.cfg.get("operator") or "未命名运营",
+                            "current_platform": self.cfg.get("platform") or "SHEIN",
+                            "store_name": "",
+                        },
+                    )
+                if r.status_code == 403:
+                    self.sig.nas_synced.emit({"ok": False, "auth_error": True})
+                elif r.status_code == 200:
+                    self.sig.nas_synced.emit({"ok": True, "data": r.json()})
+                else:
+                    self.sig.nas_synced.emit({"ok": False})
+            except Exception:
+                self.sig.nas_synced.emit({"ok": False})
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _on_nas_synced(self, res: dict):
+        if res.get("auth_error"):
+            self._online = False
+            self._auth_error = True
+            self._refresh_conn_dot()
+            self.prompt_access_code()
+            return
+        self._online = bool(res.get("ok"))
+        if self._online:
+            self._auth_error = False
+            data = res.get("data") or {}
+            plats = [p["code"] for p in (data.get("platforms") or []) if p.get("code")]
+            if plats:
+                self.cfg["cached_platforms"] = plats
+                self._fill_platforms()
+            if data.get("bound_operator") and data["bound_operator"] != self.cfg.get("operator"):
+                self.cfg["operator"] = data["bound_operator"]
+                save_config(self.cfg)
+                self._fetch_board_async()
+            else:
+                save_config(self.cfg)
+        self._refresh_conn_dot()
+
+    def _load_models_async(self):
+        def _w():
+            try:
+                with httpx.Client(timeout=6.0, trust_env=False) as c:
+                    r = c.get(f"{self.cfg['nas_url'].rstrip('/')}/api/models", headers=self._headers())
+                if r.status_code == 200:
+                    ms = r.json().get("models") or []
+                    chats = [m for m in ms if m.get("model_type") == "chat" and m.get("enabled")]
+                    imgs = [m for m in ms if m.get("model_type") == "image" and m.get("enabled")]
+                    self.sig.models_ready.emit(chats, imgs)
+            except Exception:
+                pass
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _on_chat_model_changed(self, _idx: int):
+        mid = self.mod_cb.currentData()
+        if mid is not None and mid != self.cfg.get("last_chat_model_id"):
+            self.cfg["last_chat_model_id"] = mid
+            save_config(self.cfg)
+
+    def _on_img_model_changed(self, mid):
+        self.selected_img_model_id = mid
+        if mid is not None and mid != self.cfg.get("last_img_model_id"):
+            self.cfg["last_img_model_id"] = mid
+            save_config(self.cfg)
+
+    def _on_models_ready(self, chats: list, imgs: list):
+        self.chat_models = chats
+        self.img_models = imgs
+        if imgs:
+            saved_img = self.selected_img_model_id if self.selected_img_model_id is not None else self.cfg.get("last_img_model_id")
+            if any(m["id"] == saved_img for m in imgs):
+                self.selected_img_model_id = saved_img
+            else:
+                self.selected_img_model_id = imgs[0]["id"]
+        cur = self.mod_cb.currentData()
+        if cur is None:
+            cur = self.cfg.get("last_chat_model_id")
+        self.mod_cb.blockSignals(True)
+        self.mod_cb.clear()
+        if chats:
+            for m in chats:
+                self.mod_cb.addItem(f"● {m['name']}", m["id"])
+            idx = self.mod_cb.findData(cur)
+            if idx >= 0:
+                self.mod_cb.setCurrentIndex(idx)
+        else:
+            self.mod_cb.addItem("无可用对话模型", None)
+        self.mod_cb.blockSignals(False)
+
+    def _fetch_board_async(self):
+        if not self.cfg.get("configured"):
+            return
+
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    tr = c.get(f"{self.cfg['nas_url'].rstrip('/')}/api/tasks", params={"operator": self.cfg["operator"]}, headers=self._headers())
+                    rr = c.get(f"{self.cfg['nas_url'].rstrip('/')}/api/reminders", params={"operator": self.cfg["operator"]}, headers=self._headers())
+                if tr.status_code == 403 or rr.status_code == 403:
+                    self.sig.auth_needed.emit()
+                    return
+                if tr.status_code == 200 and rr.status_code == 200:
+                    self.sig.board_ready.emit(tr.json().get("tasks") or [], rr.json().get("reminders") or [])
+            except Exception:
+                pass
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _on_board_ready(self, tasks: list, rems: list):
+        self.cached_tasks = tasks
+        self.cached_rems = rems
+        active = sum(1 for t in tasks if t.get("status") in ("pending", "accepted", "in_progress"))
+        due_cnt = sum(1 for r in rems if r.get("status") == "triggered")
+        if self.last_active_count is not None and active > self.last_active_count:
+            diff = active - self.last_active_count
+            self._desktop_alert("📬 收到新运营任务", f"新增 {diff} 条任务，请点悬浮球 ☑ 查看处理。")
+            self.show_toast(f"📬 收到 {diff} 条新任务，点 ☑ 查看")
+        # Detect boss override ("打回重做": declined -> accepted)
+        if self._last_task_status:
+            for t in tasks:
+                prev_st = self._last_task_status.get(t["id"])
+                if prev_st == "declined" and t.get("status") == "accepted":
+                    self._desktop_alert("📌 老板打回重做", f"{t.get('title','')}\n请查看最新批示并继续执行。")
+                    self.show_toast(f"📌 老板已打回重做：{t.get('title','')[:18]}")
+                    break
+        self._last_task_status = {t["id"]: t.get("status") for t in tasks}
+        self.last_active_count = active
+        total_badge = active + due_cnt
+        self.badge_lbl.setText(str(total_badge))
+        self.badge_lbl.setVisible(total_badge > 0)
+        self._place_badge()
+        self.active_pill.setText(f"{active} Active · {due_cnt} ⏰" if due_cnt else f"{active} Active")
+        if self.orb:
+            self.orb.update_badge(total_badge)
+        self._check_due_reminders()
+        if self.state == "drawer" and self.drawer_mode == "tasks" and not self._drawer_anim_active and not self._bar_anim_active:
+            self._render_drawer()
+
+    def _check_due_reminders(self):
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M")
+        due = [r for r in self.cached_rems if r.get("status") == "scheduled" and r.get("remind_at") and r["remind_at"] <= now_s]
+        if not due:
+            return
+        for r in due:
+            r["status"] = "triggered"
+            self._desktop_alert(f"⏰ 到期提醒：{r['title']}", f"{r['remind_at']}\n{r.get('detail','')}")
+            self.chat_msgs.append({"role": "ai", "text": f"⏰ 【定时提醒已到期】{r['remind_at']}\n{r['title']}\n请到「定时提醒」一键转为今日任务！"})
+
+            def _mark(rid=r["id"]):
+                try:
+                    with httpx.Client(timeout=6.0, trust_env=False) as c:
+                        c.patch(f"{self.cfg['nas_url'].rstrip('/')}/api/reminders/{rid}", headers=self._headers(), json={"status": "triggered"})
+                except Exception:
+                    pass
+
+            threading.Thread(target=_mark, daemon=True).start()
+
+    # ── Task / Reminder Mutations ──
+    def _set_task_status(self, tid: int, status: str, result_note: str = ""):
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.patch(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/tasks/{tid}",
+                        headers=self._headers(),
+                        json={"status": status, "result_note": result_note},
+                    )
+            finally:
+                self._fetch_board_async()
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _complete_task(self, tid: int):
+        dlg = DarkDialog(self, "✅ 标记任务完成", "简短填一句完成结果（选填，方便老板验收）：", ok_text="确认完成")
+        area = QPlainTextEdit()
+        area.setPlaceholderText("如：已改价至 $29.99 并替换主图")
+        area.setFixedHeight(74)
+        dlg.content_lay.addWidget(area)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._set_task_status(tid, "done", area.toPlainText().strip())
+            self.show_toast("✅ 已提交完成结果")
+
+    def _decline_task(self, tid: int):
+        dlg = DarkDialog(self, "❌ 拒绝任务", "请简短填写拒绝理由（系统将自动提炼规则入共享经验库）：", ok_text="确认拒绝")
+        area = QPlainTextEdit()
+        area.setPlaceholderText("如：该 SKU 已有活动锁定，当前改价会亏损")
+        area.setFixedHeight(74)
+        dlg.content_lay.addWidget(area)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            reason = area.toPlainText().strip()
+
+            def _w():
+                try:
+                    with httpx.Client(timeout=15.0, trust_env=False) as c:
+                        r = c.patch(
+                            f"{self.cfg['nas_url'].rstrip('/')}/api/tasks/{tid}",
+                            headers=self._headers(),
+                            json={"status": "declined", "decline_reason": reason},
+                        )
+                    if r.status_code == 200:
+                        self.sig.decline_done.emit(r.json())
+                finally:
+                    self._fetch_board_async()
+
+            threading.Thread(target=_w, daemon=True).start()
+
+    def _on_decline_done(self, res: dict):
+        if res.get("distilled_experience"):
+            self.chat_msgs.append({"role": "ai", "text": "已记录拒绝理由并同步中控台。", "exp": res["distilled_experience"]})
+        self.show_toast("已记录拒绝理由")
+
+    def _review_14d(self, t: dict):
+        remind_at = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d 10:00")
+
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.post(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/reminders",
+                        headers=self._headers(),
+                        json={
+                            "operator": self.cfg["operator"],
+                            "platform": t.get("platform") or self.cfg["platform"],
+                            "store_name": t.get("store_name") or "",
+                            "title": f"14天效果复盘：{t.get('title','')}",
+                            "detail": f"对照原定验收标准复盘转化/利润：{t.get('acceptance') or t.get('result_note') or ''}",
+                            "remind_at": remind_at,
+                        },
+                    )
+                self.sig.toast_sig.emit(f"⏰ 已设 14 天后复盘提醒 ({remind_at})", 3200)
+            finally:
+                self._fetch_board_async()
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _copy_task(self, t: dict):
+        parts = [t.get("title", "")]
+        if t.get("mechanism"):
+            parts.append(f"手段：{t['mechanism']}")
+        if t.get("rule_redline"):
+            parts.append(f"红线：{t['rule_redline']}")
+        if t.get("backend_path"):
+            parts.append(f"路径：{t['backend_path']}")
+        QApplication.clipboard().setText("\n".join(parts))
+        self.show_toast("📋 已复制任务文案")
+
+    def _add_manual_task(self):
+        title = self.man_inp.text().strip()
+        if not title:
+            return
+        self.man_inp.clear()
+
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.post(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/tasks",
+                        headers=self._headers(),
+                        json={
+                            "operator": self.cfg["operator"],
+                            "platform": self.cfg["platform"],
+                            "store_name": "",
+                            "priority": "P1",
+                            "title": title,
+                            "source": "ops_manual",
+                        },
+                    )
+            finally:
+                self._fetch_board_async()
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _add_manual_rem(self):
+        title = self.rem_inp.text().strip()
+        if not title:
+            return
+        self.rem_inp.clear()
+        dlg = DarkDialog(self, "⏰ 设置提醒时间", "选择提醒日期与时间（到点自动弹出并响铃）：", ok_text="设为提醒")
+        dte = QDateTimeEdit(QDateTime.currentDateTime().addDays(1))
+        dte.setDisplayFormat("yyyy-MM-dd HH:mm")
+        dte.setCalendarPopup(True)
+        dlg.content_lay.addWidget(dte)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        remind_at = dte.dateTime().toString("yyyy-MM-dd HH:mm")
+
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.post(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/reminders",
+                        headers=self._headers(),
+                        json={
+                            "operator": self.cfg["operator"],
+                            "platform": self.cfg["platform"],
+                            "store_name": "",
+                            "title": title,
+                            "remind_at": remind_at,
+                        },
+                    )
+            finally:
+                self._fetch_board_async()
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _convert_rem(self, rid: int):
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.post(f"{self.cfg['nas_url'].rstrip('/')}/api/reminders/{rid}/convert", headers=self._headers())
+            finally:
+                self._fetch_board_async()
+
+        self.task_subtab = "tasks"
+        self.tab_tasks.setChecked(True)
+        self.tab_rems.setChecked(False)
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _dismiss_rem(self, rid: int):
+        def _w():
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.patch(f"{self.cfg['nas_url'].rstrip('/')}/api/reminders/{rid}", headers=self._headers(), json={"status": "dismissed"})
+            finally:
+                self._fetch_board_async()
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    # ── Chat & Image Gen ──
+    def send_chat(self):
+        text = self.bar_input.text().strip()
+        if not text:
+            return
+        self.bar_input.clear()
+        img_b64 = self.pending_img_b64
+        img_label = self.pending_img_name
+        self.pending_img_b64 = None
+        self.pending_img_name = ""
+
+        self.chat_msgs.append({"role": "user", "text": f"[📷 {img_label}] {text}" if img_label else text})
+        self._save_chat_history()
+        if self.state != "drawer" or self.drawer_mode != "chat":
+            self.toggle_drawer("chat")
+        else:
+            self._render_drawer()
+
+        # Hard Experience direct shortcut: "@经验 ..." or "@硬经验 ..." (ZERO LLM diagnosis, saved directly!)
+        m_hard = re.match(r"^@(?:硬)?经验[\s:：]+(.+)$", text, re.S)
+        if m_hard:
+            rule_body = m_hard.group(1).strip()
+            if not rule_body:
+                self.show_toast("⚠️ 请在 @经验 后面填写具体内容")
+                return
+            plat = self.cfg.get("platform") or "ALL"
+            op = self.cfg.get("operator") or "运营"
+            rt = "anti_pattern" if any(k in rule_body for k in ("严禁", "禁止", "不能", "不要", "踩坑", "亏本", "避坑")) else "rule"
+
+            def _hw():
+                try:
+                    with httpx.Client(timeout=10.0, trust_env=False) as c:
+                        r = c.post(
+                            f"{self.cfg['nas_url'].rstrip('/')}/api/experiences/hard",
+                            headers=self._headers(),
+                            json={"operator": op, "platform": plat, "rule_text": rule_body, "rule_type": rt},
+                        )
+                    if r.status_code == 403:
+                        self.sig.auth_needed.emit()
+                        return
+                    self.sig.hard_exp_saved.emit(r.json())
+                except Exception as e:
+                    self.sig.hard_exp_saved.emit({"ok": False, "error": str(e)})
+
+            threading.Thread(target=_hw, daemon=True).start()
+            return
+
+        if text.startswith(("生成主图", "生图")):
+            self.chat_msgs.append({"role": "ai", "text": "🎨 正在调用 NAS 生图模型..."})
+            self._render_drawer()
+            mid = self.selected_img_model_id
+
+            def _iw():
+                try:
+                    with httpx.Client(timeout=95.0, trust_env=False) as c:
+                        r = c.post(
+                            f"{self.cfg['nas_url'].rstrip('/')}/api/llm/image",
+                            headers=self._headers(),
+                            json={"operator": self.cfg["operator"], "prompt": text, "model_db_id": mid},
+                        )
+                    self.sig.image_reply.emit(r.json())
+                except Exception as e:
+                    self.sig.image_reply.emit({"ok": False, "error": str(e)})
+
+            threading.Thread(target=_iw, daemon=True).start()
+            return
+
+        chat_mid = self.mod_cb.currentData()
+        hist = [{"role": "user" if m["role"] == "user" else "assistant", "content": m["text"]} for m in self.chat_msgs[-10:]]
+
+        def _cw():
+            try:
+                with httpx.Client(timeout=75.0, trust_env=False) as c:
+                    r = c.post(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/llm/chat",
+                        headers=self._headers(),
+                        json={
+                            "operator": self.cfg["operator"],
+                            "platform": self.cfg["platform"],
+                            "model_db_id": chat_mid,
+                            "messages": hist,
+                            "image_b64": img_b64,
+                            "distill_feedback": True,
+                        },
+                    )
+                if r.status_code == 403:
+                    self.sig.auth_needed.emit()
+                    return
+                self.sig.chat_reply.emit(r.json())
+            except Exception as e:
+                self.sig.chat_reply.emit({"ok": False, "reply": f"NAS 连接失败：{e}"})
+
+        threading.Thread(target=_cw, daemon=True).start()
+
+    def _on_hard_exp_saved(self, res: dict):
+        if res.get("ok") and res.get("experience"):
+            exp = res["experience"]
+            note = "✅ 已直接写入你的【硬经验库】（不经大模型判断，巡检与对话立即生效；老板可在中控台一键晋升全员共享）。"
+            if exp.get("deduped"):
+                note = "ℹ️ 经验库中已有相同硬经验，无需重复写入。"
+            self.chat_msgs.append({"role": "ai", "text": note, "exp": exp})
+            self.show_toast("📌 硬经验已入库")
+        else:
+            self.chat_msgs.append({"role": "ai", "text": f"⚠️ 硬经验写入失败：{res.get('error', '请检查 NAS 连接')}"})
+        self._save_chat_history()
+        if self.state == "drawer" and self.drawer_mode == "chat":
+            self._render_drawer()
+
+    def _on_chat_reply(self, res: dict):
+        self.chat_msgs.append({"role": "ai", "text": res.get("reply") or "（无回复）", "exp": res.get("distilled_experience")})
+        self._save_chat_history()
+        if self.state == "drawer" and self.drawer_mode == "chat":
+            self._render_drawer()
+
+    def _on_image_reply(self, res: dict):
+        self.chat_msgs.append({
+            "role": "ai",
+            "text": "✅ 成品主图已生成，点击下方按钮下载打开：" if res.get("ok") else f"⚠️ {res.get('error','')}",
+            "imgUrl": (res.get("url") or res.get("file_path")) if res.get("ok") else "",
+        })
+        self._save_chat_history()
+        if self.state == "drawer" and self.drawer_mode == "chat":
+            self._render_drawer()
+
+    # ── Autonomous Inspection ──
+    def _do_hide_for_cap(self):
+        if self.state != "orb":
+            self.hide()
+        self._cap_hidden_ev.set()
+
+    def _do_show_after_cap(self):
+        if self.state != "orb":
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.show()
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+
+    def start_scan(self):
+        if self._scan_running:
+            return
+        if not self.cfg.get("configured"):
+            self.open_setup_modal(True)
+            return
+        if not self._online:
+            self.show_toast("⚠️ 当前未连接 NAS，请先检查网络或点击绿点配置", 3500)
+            self._sync_nas_async()
+            return
+        self._scan_running = True
+        self._scan_stop.clear()
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("⏳ 巡检中")
+        self.stop_btn.show()
+        self.strip_visible = False
+        self.strip_widget.hide()
+        self._position_widgets()
+        self.update()
+        # Plan A+: Hide BOTH the main HUD AND the Orb during inspection — ONLY show the sleek bottom-right MiniScanPill!
+        self._saved_orb_pos = (self.orb.x, self.orb.y) if self.orb else (140, 560)
+        self._bar_anim_active = False
+        self._drawer_anim_active = False
+        self.scan_pill.set_text("正在查找目标浏览器窗口...")
+        self.scan_pill.show_bottom_right()
+        self.state = "orb"
+        self.drawer_widget.hide()
+        self.bar_widget.hide()
+        self.hide()
+        if self.orb:
+            self.orb.hide()
+
+        chat_mid = self.mod_cb.currentData()
+        model_name = self.mod_cb.currentText()
+        prefer_incog = bool(self.incog_cb.isChecked())
+
+        def _prog(msg: str, step: int = 0, total: int = 0):
+            self.sig.scan_progress.emit(step, total, msg)
+
+        def _hide_cap():
+            # With WDA_EXCLUDEFROMCAPTURE active, OS screenshots ALREADY exclude all our windows — 0 blink, 0 wait!
+            if self._exclude_ok:
+                return
+            if self.state != "orb":
+                self._cap_hidden_ev.clear()
+                self.sig.hide_for_cap.emit()
+                self._cap_hidden_ev.wait(timeout=0.4)
+                time.sleep(0.03)
+
+        def _show_cap():
+            if self._exclude_ok:
+                return
+            if self.state != "orb":
+                self.sig.show_after_cap.emit()
+
+        def _worker():
+            try:
+                res = run_quick_scan(
+                    nas_url=self.cfg["nas_url"],
+                    operator=self.cfg["operator"],
+                    platform=self.cfg["platform"],
+                    store_name="",
+                    chat_model_id=chat_mid,
+                    access_code=self.cfg.get("access_code", ""),
+                    stop_event=self._scan_stop,
+                    on_progress=_prog,
+                    model_name=model_name,
+                    before_capture=_hide_cap,
+                    after_capture=_show_cap,
+                    prefer_incognito=prefer_incog,
+                )
+            except Exception as e:
+                res = {"ok": False, "reply": f"巡检异常：{e}"}
+            self.sig.scan_finished.emit(res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_stop_hotkey(self, spec: str, silent: bool = False) -> bool:
+        ok = self._hotkey_mgr.start(spec)
+        self.scan_pill.set_hotkey_label(spec if ok else "")
+        if not silent:
+            if ok:
+                self.show_toast(f"⌨️ 急停热键已生效：{spec}")
+            else:
+                self.show_toast(f"⚠️ 急停热键 {spec} 注册失败（可能被占用）")
+        return ok
+
+    def _handle_hotkey_raw(self):
+        # Immediately trip the stop event from the hotkey thread so physical_agent halts with zero lag!
+        if self._scan_running:
+            self._scan_stop.set()
+        self.sig.hotkey_stop.emit()
+
+    def _on_hotkey_stop(self):
+        hk = self.cfg.get("stop_hotkey") or "Ctrl+Alt+S"
+        if self._scan_running:
+            self.strip_lbl.setText(f"已触发急停（{hk}）...")
+            self.scan_pill.set_text(f"已触发急停（{hk}）...")
+            self.show_toast(f"⏹ 已通过热键 {hk} 触发急停")
+        else:
+            self.show_toast(f"⌨️ 急停热键 {hk} 正常就绪（当前未在巡检）", 1800)
+
+    def _on_incog_toggled(self, checked: bool):
+        self.cfg["prefer_incognito"] = bool(checked)
+        save_config(self.cfg)
+        self.show_toast("🕵️ 已开启：找不到窗口时启动无痕浏览器" if checked else "🌐 已切换：找不到窗口时启动常规浏览器", 2000)
+
+    def stop_scan(self):
+        self._scan_stop.set()
+        self.strip_lbl.setText("正在急停...")
+        self.scan_pill.set_text("正在急停...")
+
+    def _on_scan_progress(self, step: int, total: int, msg: str):
+        prefix = f"[{step}/{total}] " if total else ""
+        full_msg = prefix + msg
+        self.strip_lbl.setText(full_msg)
+        self.scan_pill.set_text(full_msg)
+
+    def _on_scan_finished(self, res: dict):
+        self._scan_running = False
+        self.scan_btn.setEnabled(True)
+        self.scan_btn.setText("▶ 巡检")
+        self.stop_btn.hide()
+        self.strip_visible = False
+        self.strip_widget.hide()
+        self.scan_pill.hide()
+        self._position_widgets()
+        self.update()
+        # Restore the Orb cleanly where it was before inspection started (non-blocking WM_WAKE)
+        if self.orb:
+            ox, oy = getattr(self, "_saved_orb_pos", (self.orb.x, self.orb.y))
+            self.orb.show_at(ox, oy)
+        if res.get("auth_error"):
+            self.prompt_access_code()
+        self.chat_msgs.append({"role": "ai", "text": res.get("reply") or "巡检完成！"})
+        self._save_chat_history()
+        self._notify_beep()
+        added_t = res.get("added_tasks", 0)
+        summary_tip = (
+            f"已中止：{res.get('reply', '')[:60]}"
+            if res.get("stopped")
+            else (f"新增 {added_t} 条任务，点击桌面呼吸球查看完整报告。" if res.get("ok") else (res.get("reply", "巡检失败")[:80]))
+        )
+        self._desktop_alert("🏁 巡检已结束" if res.get("ok") else "⚠️ 巡检未完成", summary_tip)
+        if self.state == "drawer":
+            self.drawer_mode = "chat"
+            self._render_drawer()
+        self._fetch_board_async()
+
+    # ── Assets & Desktop Alerts ──
+    def _download_asset(self, url_or_path: str):
+        p = Path(url_or_path)
+        if p.exists():
+            return p
+        rel = str(url_or_path)
+        if rel.startswith("/assets/"):
+            rel = "/api/assets/" + rel[len("/assets/"):]
+        if rel.startswith("/api/assets/") or rel.startswith(("http://", "https://")):
+            full_url = rel if rel.startswith(("http://", "https://")) else (self.cfg["nas_url"].rstrip("/") + rel)
+            DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            fname = Path(rel.split("?")[0]).name or f"asset_{int(time.time())}.png"
+            dest = DOWNLOADS_DIR / fname
+            try:
+                with httpx.Client(timeout=20.0, trust_env=False) as c:
+                    r = c.get(full_url, headers=self._headers())
+                    if r.status_code == 200:
+                        dest.write_bytes(r.content)
+                        return dest
+            except Exception:
+                return None
+        return None
+
+    def _open_asset(self, path_str: str, select: bool = False):
+        def _w():
+            p = self._download_asset(path_str)
+            if p and p.exists():
+                if select:
+                    subprocess.Popen(["explorer", f"/select,{p}"])
+                else:
+                    os.startfile(str(p))
+            else:
+                self.sig.toast_sig.emit("⚠️ 附件下载失败", 2500)
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _notify_beep(self):
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            pass
+
+    def _desktop_alert(self, title: str, message: str):
+        self._notify_beep()
+        self.sig.alert_sig.emit(str(title), str(message))
+
+    def _show_styled_alert(self, title: str, message: str):
+        """Sleek frameless PyQt6 glowing sci-fi notification card (replaces ugly tkinter dialog!)."""
+        w = QWidget()
+        w.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        w.setFixedWidth(390)
+
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(14, 14, 14, 14)
+
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame#alertCard {"
+            "  background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #1d2a37,stop:1 #121c25);"
+            "  border: 1px solid rgba(68, 208, 238, 0.68);"
+            "  border-radius: 12px;"
+            "}"
+        )
+        card.setObjectName("alertCard")
+        from PyQt6.QtWidgets import QGraphicsDropShadowEffect
+        sh = QGraphicsDropShadowEffect(card)
+        sh.setBlurRadius(20)
+        sh.setOffset(0, 5)
+        sh.setColor(QColor(0, 8, 16, 175))
+        card.setGraphicsEffect(sh)
+
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 12, 14, 12)
+        cl.setSpacing(7)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        dot = QLabel("●")
+        dot.setStyleSheet("color:#38d2ee; font-size:10px; border:none; background:transparent;")
+        hdr.addWidget(dot)
+        tl = QLabel(title)
+        tl.setWordWrap(True)
+        tl.setStyleSheet("color:#7ee8fa; font-size:13px; font-weight:700; border:none; background:transparent;")
+        hdr.addWidget(tl, 1)
+        xbtn = QPushButton("✕")
+        xbtn.setFixedSize(22, 22)
+        xbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        xbtn.setStyleSheet(
+            "QPushButton { background:transparent; border:none; color:#7f95a8; font-size:12px; border-radius:5px; }"
+            "QPushButton:hover { color:#fb7185; background:rgba(244,63,94,0.14); }"
+        )
+        hdr.addWidget(xbtn)
+        cl.addLayout(hdr)
+
+        ml = QLabel(message)
+        ml.setWordWrap(True)
+        ml.setStyleSheet("color:#dce7f0; font-size:12px; line-height:1.45; border:none; background:transparent;")
+        cl.addWidget(ml)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        ok = QPushButton("知道了")
+        ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok.setStyleSheet(
+            "QPushButton { background: rgba(20,184,224,0.22); color:#7ee8fa; border:1px solid rgba(56,208,240,0.58);"
+            "border-radius:6px; padding:4px 16px; font-size:11.5px; font-weight:600; }"
+            "QPushButton:hover { background: rgba(20,184,224,0.38); }"
+        )
+        foot.addWidget(ok)
+        cl.addLayout(foot)
+        outer.addWidget(card)
+        w.adjustSize()
+
+        scr = QApplication.primaryScreen().availableGeometry()
+        idx = len([a for a in self._active_alerts if a.isVisible()])
+        x = scr.right() - w.width() - 16
+        y = scr.top() + 24 + idx * (w.height() + 6)
+        w.move(x, y)
+
+        def _dismiss():
+            w.hide()
+            if w in self._active_alerts:
+                self._active_alerts.remove(w)
+            w.deleteLater()
+
+        ok.clicked.connect(_dismiss)
+        xbtn.clicked.connect(_dismiss)
+        QTimer.singleShot(18000, _dismiss)
+        self._active_alerts.append(w)
+        w.show()
+        w.raise_()
+        _exclude_from_capture(w)
+
+    # ── System Tray & Windows Startup Toggle ──
+    def _autostart_cmd(self) -> str:
+        if getattr(sys, "frozen", False):
+            return f'"{sys.executable}"'
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        exe = str(pyw if pyw.exists() else Path(sys.executable))
+        return f'"{exe}" "{Path(__file__).with_name("main.py").resolve()}"'
+
+    def _is_autostart_on(self) -> bool:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as k:
+                val, _ = winreg.QueryValueEx(k, "StoreCopilotOps")
+                return bool(val)
+        except Exception:
+            return False
+
+    def _toggle_autostart(self, checked: bool):
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as k:
+                if checked:
+                    winreg.SetValueEx(k, "StoreCopilotOps", 0, winreg.REG_SZ, self._autostart_cmd())
+                    self.show_toast("✅ 已开启开机自启")
+                else:
+                    try:
+                        winreg.DeleteValue(k, "StoreCopilotOps")
+                    except FileNotFoundError:
+                        pass
+                    self.show_toast("已关闭开机自启")
+        except Exception as e:
+            self.show_toast(f"⚠️ 设置失败：{e}")
+
+    def _setup_tray(self):
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                self.tray = None
+                return
+            icon = QIcon(_pil_to_qpixmap(render_orb_rgba(size=64, badge_count=0, glow_phase=0.7)))
+            self.tray = QSystemTrayIcon(icon, self)
+            self.tray.setToolTip("StoreCopilot 运营助手")
+            menu = QMenu()
+            menu.setStyleSheet(
+                "QMenu { background:#141e27; color:#eaf2f8; border:1px solid rgba(68,208,238,0.5); padding:4px; }"
+                "QMenu::item { padding:6px 18px; border-radius:4px; }"
+                "QMenu::item:selected { background:rgba(14,116,144,0.45); }"
+            )
+            act_show = QAction("显示 / 重置悬浮球位置", self)
+            act_show.triggered.connect(self._reset_orb_home)
+            act_cfg = QAction("⚙ 连接配置 (NAS)", self)
+            act_cfg.triggered.connect(lambda: self.open_setup_modal(False))
+            act_auto = QAction("开机自动启动", self)
+            act_auto.setCheckable(True)
+            act_auto.setChecked(self._is_autostart_on())
+            act_auto.triggered.connect(self._toggle_autostart)
+            act_quit = QAction("退出 StoreCopilot", self)
+            act_quit.triggered.connect(self.close_app)
+            menu.addAction(act_show)
+            menu.addAction(act_cfg)
+            menu.addAction(act_auto)
+            menu.addSeparator()
+            menu.addAction(act_quit)
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(lambda r: self._reset_orb_home() if r == QSystemTrayIcon.ActivationReason.DoubleClick else None)
+            self.tray.show()
+        except Exception:
+            self.tray = None
+
+    def _reset_orb_home(self):
+        if self.state != "orb":
+            self.collapse_to_orb()
+        elif self.orb:
+            self.orb.show_at(140, 560)
+
+    def close_app(self):
+        self._scan_stop.set()
+        if getattr(self, "_hotkey_mgr", None):
+            self._hotkey_mgr.stop()
+        if getattr(self, "tray", None):
+            self.tray.hide()
+        if self.orb:
+            self.orb.destroy()
+        QApplication.quit()
+        os._exit(0)
+
+
+class _PasteLineEdit(QLineEdit):
+    """QLineEdit that intercepts Ctrl+V image paste straight into the AI chat."""
+
+    def __init__(self, on_image_cb):
+        super().__init__()
+        self._on_image_cb = on_image_cb
+
+    def keyPressEvent(self, e):
+        if e.matches(e.StandardKey.Paste) if hasattr(e, "StandardKey") else (
+            (e.modifiers() & Qt.KeyboardModifier.ControlModifier) and e.key() == Qt.Key.Key_V
+        ):
+            cb = QApplication.clipboard()
+            md = cb.mimeData()
+            if md and md.hasImage():
+                img = cb.image()
+                if not img.isNull():
+                    self._on_image_cb(img)
+                    return
+        super().keyPressEvent(e)
+
+
+def run_hud():
+    # Install persistent crash/exception logging so any future freeze/exit leaves exact traceback
+    log_path = APP_DIR / "client_debug.log"
+    try:
+        lf = open(log_path, "a", encoding="utf-8", buffering=1)
+        lf.write(f"\n=== StoreCopilot start {datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
+        faulthandler.enable(lf)
+
+        def _ex_hook(etype, val, tb):
+            lf.write("".join(traceback.format_exception(etype, val, tb)) + "\n")
+            lf.flush()
+
+        def _th_hook(args):
+            lf.write(f"[Thread {args.thread.name if args.thread else '?'}] " + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)) + "\n")
+            lf.flush()
+
+        sys.excepthook = _ex_hook
+        threading.excepthook = _th_hook
+    except Exception:
+        pass
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    hud = StoreCopilotHud()
+    # Starts hidden as the untouched pure transparent circular Orb (orb_thread.py)!
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    run_hud()
