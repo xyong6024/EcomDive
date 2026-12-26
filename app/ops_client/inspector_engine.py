@@ -915,7 +915,10 @@ def run_quick_scan(
                 log_entry = {
                     "n": step, "page": page_name, "action": action,
                     "target": target_label or (parsed.get("url") or parsed.get("text") or ""),
-                    "reason": reason, "findings": findings[:240],
+                    "goal": current_goal[:140],
+                    "reason": reason,
+                    "findings": findings[:500],
+                    "raw_reply": (res.get("reply") or "")[:1200],
                     "ts": datetime.now().strftime("%H:%M:%S"),
                 }
 
@@ -1320,7 +1323,7 @@ def run_quick_scan(
                 f"📌 已同步至 NAS 老板端与左侧任务栏：新增今日任务 {added_t} 条、定时提醒 {added_r} 条"
                 + (f"、Nano Banana 成品主图 {img_count} 张" if img_count else "")
                 + (f"、可上传 CSV 表 {csv_count} 份" if csv_count else "")
-                + "。\n请点击上方 ☑ 逐条验收（Accept / Decline）。"
+                + "。\n请点击上方 ☑ 逐条验收（接受 / 拒绝）。"
             )
             return {
                 "ok": True,

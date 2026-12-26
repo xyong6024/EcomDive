@@ -205,6 +205,7 @@
           </select>
           <button class="btn-sm btn-ghost" id="btnResetFilters" style="display:none;" onclick="quickFilter('reset')">✕ 重置筛选</button>
           <button class="btn-sm btn-ghost" onclick="exportTasksCsv()">📥 导出 CSV</button>
+          <button class="btn-sm btn-red" onclick="clearAllTasks()" title="清空全部历史任务，方便从头干净测试">🗑 清空任务</button>
         </div>
       </h2>
       <table>
@@ -372,16 +373,16 @@
       <h2>🔗 领星 ERP API（同步海外仓实时库存与库龄，适用平台由你勾选）</h2>
       <p class="muted" id="lxInfo" style="margin-bottom:12px;">状态检测中...</p>
       <div class="form-row">
-        <input id="lx-appid" placeholder="领星 AppID" />
-        <input id="lx-secret" type="password" placeholder="领星 AppSecret" />
-        <input id="lx-url" value="https://openapi.lingxing.com" placeholder="API Base URL" />
+        <input id="lx-appid" placeholder="领星 AppID" oninput="markLxDirty()" />
+        <input id="lx-secret" type="password" placeholder="领星 AppSecret" oninput="markLxDirty()" />
+        <input id="lx-url" value="https://openapi.lingxing.com" placeholder="API Base URL" oninput="markLxDirty()" />
       </div>
       <div style="margin-bottom:12px; padding:9px 12px; background:var(--bg); border:1px solid var(--border); border-radius:8px;">
         <div class="muted" style="font-weight:700; color:var(--text); margin-bottom:6px;">领星三方仓库存适用平台（由你自由勾选）：</div>
-        <div id="lxPlatChecks" style="display:flex; gap:12px; flex-wrap:wrap; font-size:12.5px;"></div>
+        <div id="lxPlatChecks" style="display:flex; gap:12px; flex-wrap:wrap; font-size:12.5px;" onchange="markLxDirty()"></div>
       </div>
       <div style="display:flex; gap:10px;">
-        <button class="btn" onclick="saveLingxing()">保存领星配置与适用平台</button>
+        <button id="btnSaveLx" class="btn btn-ghost" style="opacity:0.42;cursor:not-allowed;" disabled onclick="saveLingxing()">保存领星配置与适用平台</button>
         <button class="btn btn-ghost" onclick="syncLingxing()">立即测试同步海外仓库存</button>
       </div>
     </div>
@@ -424,17 +425,17 @@
     <div class="card">
       <h2>🧩 巡检与协作规则</h2>
       <div class="form-row" style="align-items:flex-end;">
-        <div><label class="muted">单次巡检最大步数（3–80）</label><input id="st-steps" type="number" min="3" max="80" /></div>
-        <div><label class="muted">单次巡检最长分钟（2–120）</label><input id="st-mins" type="number" min="2" max="120" /></div>
+        <div><label class="muted">单次巡检最大步数（3–80）</label><input id="st-steps" type="number" min="3" max="80" oninput="markSettingsDirty()" /></div>
+        <div><label class="muted">单次巡检最长分钟（2–120）</label><input id="st-mins" type="number" min="2" max="120" oninput="markSettingsDirty()" /></div>
         <div>
           <label class="muted">运营提炼的经验是否需要老板审核</label>
-          <select id="st-review"><option value="0">直接全员生效</option><option value="1">先待老板审核再生效</option></select>
+          <select id="st-review" onchange="markSettingsDirty()"><option value="0">直接全员生效</option><option value="1">先待老板审核再生效</option></select>
         </div>
       </div>
       <div class="form-row" style="align-items:flex-end;">
-        <div style="flex:2;"><label class="muted">终端接入码（运营端必须填写相同接入码才能连接；留空=不校验）</label><input id="st-code" placeholder="如：SKY2026" /></div>
-        <button class="btn btn-ghost" onclick="document.getElementById('st-code').value = Math.random().toString(36).slice(2, 8).toUpperCase()">🎲 随机生成</button>
-        <button class="btn" onclick="saveGlobalSettings()">保存规则</button>
+        <div style="flex:2;"><label class="muted">终端接入码（运营端必须填写相同接入码才能连接；留空=不校验）</label><input id="st-code" placeholder="如：SKY2026" oninput="markSettingsDirty()" /></div>
+        <button class="btn btn-ghost" onclick="document.getElementById('st-code').value = Math.random().toString(36).slice(2, 8).toUpperCase(); markSettingsDirty();">🎲 随机生成</button>
+        <button id="btnSaveSettings" class="btn btn-ghost" style="opacity:0.42;cursor:not-allowed;" disabled onclick="saveGlobalSettings()">保存规则</button>
       </div>
       <p class="muted">提示：需先设置老板密码后，接入码才会生效（防止内网其他设备乱调用大模型烧 Token）。修改接入码后，已部署的运营端需在其 config.json 的 access_code 里同步。</p>
     </div>
@@ -442,11 +443,11 @@
     <div class="card">
       <h2>🔐 安全备份与操作审计日志</h2>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px;">
-        <input id="pw-old" type="password" placeholder="原密码" />
-        <input id="pw-new" type="password" placeholder="新密码（至少 6 位）" />
+        <input id="pw-old" type="password" placeholder="原密码" oninput="markPwDirty()" />
+        <input id="pw-new" type="password" placeholder="新密码（至少 6 位）" oninput="markPwDirty()" />
       </div>
       <div style="display:flex; gap:10px; margin-bottom:14px;">
-        <button class="btn" onclick="changePassword()">修改老板密码</button>
+        <button id="btnSavePw" class="btn btn-ghost" style="opacity:0.42;cursor:not-allowed;" disabled onclick="changePassword()">修改密码</button>
         <a class="btn btn-ghost" href="/api/backup/db" style="text-decoration:none;display:inline-flex;align-items:center;">💾 一键导出数据库备份</a>
       </div>
       <div id="auditBox" class="muted" style="max-height:190px;overflow:auto;">暂无操作记录</div>
@@ -971,7 +972,11 @@ function renderExpsTable() {
           <button class="btn-sm btn-green" onclick="restoreExp(${e.id})">恢复</button>
           <button class="btn-sm btn-red" onclick="delExp(${e.id}, 1)">彻底删除</button>
         ` : `
-          ${sc === 'personal' ? `<button class="btn-sm btn-green" onclick="promoteExp(${e.id}, 'company')" title="升级为全员共享规范">⬆ 晋升共享</button>` : `<button class="btn-sm btn-ghost" onclick="promoteExp(${e.id}, 'personal')">降为个人</button>`}
+          ${sc === 'personal'
+            ? `<button class="btn-sm btn-green" onclick="promoteExp(${e.id}, 'company')" title="升级为全员共享规范">⬆ 晋升共享</button>`
+            : (e.source_operator && !['老板规范', '实测沉淀', '系统', 'boss'].includes(e.source_operator)
+                ? `<button class="btn-sm btn-ghost" onclick="promoteExp(${e.id}, 'personal')" title="退回为 ${escHtml(e.source_operator)} 个人专属">降给 ${escHtml(e.source_operator)}</button>`
+                : '')}
           ${e.approved ? `<button class="btn-sm btn-ghost" onclick="approveExp(${e.id}, 0)">停用</button>` : `<button class="btn-sm btn-green" onclick="approveExp(${e.id}, 1)">通过</button>`}
           <button class="btn-sm btn-ghost" onclick="editExp(${e.id})">编辑</button>
           <button class="btn-sm btn-red" onclick="delExp(${e.id}, 0)">移入回收站</button>
@@ -1352,17 +1357,19 @@ async function loadAll() {
   fillGlobalSettings(setRes);
 
   const termBody = document.getElementById('termBody');
-  if (termBody && document.activeElement?.dataset?.termInput !== '1') {
+  if (termBody && document.activeElement?.dataset?.termInput !== '1' && DIRTY_TERMS.size === 0) {
+    ORIG_TERM_SNAP = {};
+    (termsRes.terminals || []).forEach(t => { ORIG_TERM_SNAP[t.device_id] = (t.operator_name || '').trim(); });
     termBody.innerHTML = (termsRes.terminals || []).map(t => `
-      <tr>
+      <tr id="tb-row-${t.device_id}" style="transition:background .15s;">
         <td><span class="badge ${t.online ? 'b-green' : 'b-yellow'}">${t.online ? '🟢 在线' : '⚪ 离线'}</span></td>
         <td><b>${t.hostname || '未知电脑'}</b><div class="muted">ID: ${t.device_id}</div></td>
         <td><span class="badge b-blue">${t.current_platform}</span></td>
-        <td><input data-term-input="1" id="top-${t.device_id}" value="${t.operator_name}" style="max-width:180px;" /></td>
+        <td><input data-term-input="1" id="top-${t.device_id}" value="${escHtml(t.operator_name || '')}" style="max-width:180px;" oninput="markTermDirty('${jsArg(t.device_id)}')" /></td>
         <td class="muted">${t.last_seen}</td>
         <td style="white-space:nowrap;">
-          <button class="btn-sm btn-green" onclick="rebindTerm('${t.device_id}')">保存绑定</button>
-          <button class="btn-sm btn-red" onclick="delTerm('${t.device_id}')">移除</button>
+          <button id="tb-save-${t.device_id}" class="btn-sm btn-ghost" style="opacity:0.42;cursor:not-allowed;" disabled onclick="rebindTerm('${jsArg(t.device_id)}')">保存绑定</button>
+          <button class="btn-sm btn-red" onclick="delTerm('${jsArg(t.device_id)}')">移除</button>
         </td>
       </tr>
     `).join('') || '<tr><td colspan="6" class="muted">尚无终端上线（运营打开本地 .exe 后 5 秒内自动出现在这里）</td></tr>';
@@ -1454,10 +1461,14 @@ async function loadAll() {
     ).join('') || '暂无关键操作记录';
   }
 
-  document.getElementById('lx-appid').value = lx.config.app_id || '';
-  document.getElementById('lx-url').value = lx.config.base_url || 'https://openapi.lingxing.com';
-  const lxPlats = new Set(lx.config.platforms || ['SHEIN', 'Temu', 'eBay', 'Shopify']);
-  document.querySelectorAll('.lx-plat-cb').forEach(x => { x.checked = lxPlats.has(x.value); });
+  if (!LX_DIRTY) {
+    document.getElementById('lx-appid').value = lx.config.app_id || '';
+    document.getElementById('lx-url').value = lx.config.base_url || 'https://openapi.lingxing.com';
+    const lxPlats = new Set(lx.config.platforms || ['SHEIN', 'Temu', 'eBay', 'Shopify']);
+    document.querySelectorAll('.lx-plat-cb').forEach(x => { x.checked = lxPlats.has(x.value); });
+    ORIG_LX_SNAP = _lxSnap();
+    _setBtnDirty('btnSaveLx', false, '保存领星配置与适用平台', 'btn');
+  }
   document.getElementById('lxInfo').innerHTML =
     `当前状态：<b>${lx.config.status}</b> ｜ 已缓存海外仓 SKU：<b>${lx.cached_sku_count}</b> ｜ 上次同步：${lx.synced_at || '从未同步'}`;
 }
@@ -1619,8 +1630,11 @@ function renderScanSteps(onlyWarn = false) {
     <div class="step-row">
       <div class="step-n">${s.n ?? i + 1}</div>
       <div>
-        <b>${escHtml(s.page || '')}</b> <span class="badge ${s.action==='blocked_write'?'b-red':'b-blue'}">${escHtml(s.action || '')}</span> ${s.target ? escHtml(s.target) : ''}
-        <div class="muted">${escHtml(s.reason || s.findings || '')}</div>
+        <b>${escHtml(s.page || '')}</b> <span class="badge ${s.action==='blocked_write'?'b-red':'b-blue'}">${escHtml(s.action || '')}</span> ${s.target ? escHtml(s.target) : ''} ${s.ts ? `<span class="muted" style="font-size:11px;margin-left:6px;">${escHtml(s.ts)}</span>` : ''}
+        ${s.goal ? `<div class="muted" style="color:#67e8f9;font-size:11.5px;margin-top:3px;">🎯 阶段目标：${escHtml(s.goal)}</div>` : ''}
+        ${s.findings ? `<div style="color:#e2f1fa;font-size:12px;margin-top:4px;background:rgba(14,165,201,0.08);border-left:2px solid #38d2ee;padding:4px 8px;border-radius:4px;">🔍 模型发现：${escHtml(s.findings)}</div>` : ''}
+        ${s.reason ? `<div class="muted" style="margin-top:3px;">💭 决策理由：${escHtml(s.reason)}</div>` : ''}
+        ${s.raw_reply ? `<details style="margin-top:4px;"><summary class="muted" style="cursor:pointer;font-size:11px;color:#94a3b8;">📄 展开大模型原始返回</summary><pre style="margin-top:4px;padding:8px;background:rgba(8,14,22,0.85);border:1px solid var(--border);border-radius:6px;font-size:11px;color:#cbd5e1;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;">${escHtml(s.raw_reply)}</pre></details>` : ''}
         ${s.thumb_url ? `<img src="${escHtml(s.thumb_url)}" onclick="previewImg('${jsArg(s.thumb_url)}','步骤 #${s.n ?? i+1} 截图回放')" style="margin-top:6px;max-width:240px;border-radius:6px;border:1px solid var(--border);cursor:pointer;" />` : ''}
       </div>
     </div>`).join('') || '<div class="muted">无匹配步骤记录</div>';
@@ -1647,13 +1661,74 @@ async function openScan(id) {
 }
 function closeScanModal() { document.getElementById('scanModal').classList.remove('open'); }
 
+let ORIG_SETTINGS_SNAP = '';
+let SETTINGS_DIRTY = false;
+let ORIG_LX_SNAP = '';
+let LX_DIRTY = false;
+const DIRTY_TERMS = new Set();
+let ORIG_TERM_SNAP = {};
+
+function _setBtnDirty(btnId, dirty, label, activeCls = 'btn') {
+  const b = document.getElementById(btnId);
+  if (!b) return;
+  if (dirty) {
+    b.disabled = false;
+    b.className = activeCls;
+    b.style.opacity = '1';
+    b.style.cursor = 'pointer';
+    b.textContent = '● ' + label;
+  } else {
+    b.disabled = true;
+    b.className = activeCls.includes('btn-sm') ? 'btn-sm btn-ghost' : 'btn btn-ghost';
+    b.style.opacity = '0.42';
+    b.style.cursor = 'not-allowed';
+    b.textContent = label;
+  }
+}
+function _settingsSnap() {
+  return `${document.getElementById('st-steps')?.value || ''}|${document.getElementById('st-mins')?.value || ''}|${document.getElementById('st-review')?.value || '0'}|${(document.getElementById('st-code')?.value || '').trim()}`;
+}
+function markSettingsDirty() {
+  SETTINGS_DIRTY = _settingsSnap() !== ORIG_SETTINGS_SNAP;
+  _setBtnDirty('btnSaveSettings', SETTINGS_DIRTY, '保存规则', 'btn');
+}
+function _lxSnap() {
+  const plats = Array.from(document.querySelectorAll('.lx-plat-cb:checked')).map(x => x.value).sort().join(',');
+  return `${(document.getElementById('lx-appid')?.value || '').trim()}|${(document.getElementById('lx-secret')?.value || '').trim()}|${(document.getElementById('lx-url')?.value || '').trim()}|${plats}`;
+}
+function markLxDirty() {
+  LX_DIRTY = _lxSnap() !== ORIG_LX_SNAP;
+  _setBtnDirty('btnSaveLx', LX_DIRTY, '保存领星配置与适用平台', 'btn');
+}
+function markPwDirty() {
+  const o = (document.getElementById('pw-old')?.value || '').trim();
+  const n = (document.getElementById('pw-new')?.value || '').trim();
+  _setBtnDirty('btnSavePw', Boolean(o && n.length >= 6), '修改密码', 'btn');
+}
+function markTermDirty(deviceId) {
+  const cur = (document.getElementById('top-' + deviceId)?.value || '').trim();
+  const dirty = cur !== (ORIG_TERM_SNAP[deviceId] || '');
+  const row = document.getElementById('tb-row-' + deviceId);
+  if (dirty) {
+    DIRTY_TERMS.add(deviceId);
+    _setBtnDirty('tb-save-' + deviceId, true, '保存绑定', 'btn-sm btn-green');
+    if (row) { row.style.background = 'rgba(14,165,201,0.10)'; row.style.boxShadow = 'inset 3px 0 0 #38d2ee'; }
+  } else {
+    DIRTY_TERMS.delete(deviceId);
+    _setBtnDirty('tb-save-' + deviceId, false, '保存绑定', 'btn-sm btn-green');
+    if (row) { row.style.background = ''; row.style.boxShadow = ''; }
+  }
+}
+
 function fillGlobalSettings(s) {
   const box = document.getElementById('sec-settings');
-  if (!s || (box && box.contains(document.activeElement) && ['INPUT', 'SELECT'].includes(document.activeElement.tagName))) return;
+  if (!s || SETTINGS_DIRTY || (box && box.contains(document.activeElement) && ['INPUT', 'SELECT'].includes(document.activeElement.tagName))) return;
   document.getElementById('st-steps').value = s.scan_max_steps;
   document.getElementById('st-mins').value = s.scan_max_minutes;
   document.getElementById('st-review').value = String(s.exp_require_review ? 1 : 0);
   document.getElementById('st-code').value = s.terminal_code || '';
+  ORIG_SETTINGS_SNAP = _settingsSnap();
+  _setBtnDirty('btnSaveSettings', false, '保存规则', 'btn');
 }
 async function saveGlobalSettings() {
   const r = await fetch('/api/settings', {
@@ -1665,7 +1740,12 @@ async function saveGlobalSettings() {
       terminal_code: document.getElementById('st-code').value.trim(),
     })
   });
-  if (r.ok) toast('规则已保存，运营端下次巡检立即生效');
+  if (r.ok) {
+    ORIG_SETTINGS_SNAP = _settingsSnap();
+    SETTINGS_DIRTY = false;
+    _setBtnDirty('btnSaveSettings', false, '保存规则', 'btn');
+    toast('规则已保存，运营端下次巡检立即生效');
+  }
 }
 const DIRTY_PLATS = new Set();
 let ORIG_PLAT_SNAP = {};
@@ -1719,6 +1799,18 @@ async function delTask(id) {
   await fetch(`/api/tasks/${id}`, {method: 'DELETE'});
   toast('任务已删除');
   loadAll();
+}
+async function clearAllTasks() {
+  if (!(await askConfirm('确认一键清空当前全部任务吗？（不可恢复，巡检日报与经验库不受影响）', '清空全部任务'))) return;
+  const r = await fetch('/api/tasks', {method: 'DELETE'});
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    FILTER_SCAN_ID = 0;
+    toast(`已清空全部任务（共 ${d.deleted ?? 0} 条）`);
+    loadAll();
+  } else {
+    toast(d.detail || '清空失败');
+  }
 }
 
 async function bossAssignTask() {
@@ -1976,6 +2068,9 @@ async function saveLingxing() {
       platforms: plats.length ? plats : ['SHEIN', 'Temu', 'eBay', 'Shopify'],
     })
   });
+  ORIG_LX_SNAP = _lxSnap();
+  LX_DIRTY = false;
+  _setBtnDirty('btnSaveLx', false, '保存领星配置与适用平台', 'btn');
   toast('领星配置与适用平台已保存'); loadAll();
 }
 async function syncLingxing() {
@@ -2025,6 +2120,9 @@ async function rebindTerm(deviceId) {
     method: 'PATCH', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({operator_name: name})
   });
+  ORIG_TERM_SNAP[deviceId] = name;
+  DIRTY_TERMS.delete(deviceId);
+  markTermDirty(deviceId);
   toast(`终端已绑定至「${name}」，客户端将自动同步`); loadAll();
 }
 async function delTerm(deviceId) {

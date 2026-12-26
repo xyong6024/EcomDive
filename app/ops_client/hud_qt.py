@@ -211,10 +211,15 @@ def parse_hotkey_spec(spec: str):
 
 
 class GlobalHotkeyThread:
-    """Runs a tiny Win32 message loop for RegisterHotKey(WM_HOTKEY=0x0312)."""
+    """Dual kill-switch Win32 loop:
+    1) Custom user hotkey via RegisterHotKey(WM_HOTKEY=0x0312).
+    2) Hardcoded universal physical-Esc kill switch via WH_KEYBOARD_LL (ignores LLKHF_INJECTED=0x10
+       so AI's own SendInput(Esc) popup-closer NEVER triggers emergency stop, and never conflicts with any app!).
+    """
 
-    def __init__(self, on_fire):
+    def __init__(self, on_fire, on_esc=None):
         self._on_fire = on_fire
+        self._on_esc = on_esc or on_fire
         self._tid = 0
         self._thread = None
         self._spec = ""
@@ -223,24 +228,57 @@ class GlobalHotkeyThread:
     def start(self, spec: str) -> bool:
         self.stop()
         parsed = parse_hotkey_spec(spec)
-        if not parsed:
-            return False
-        mods, vk = parsed
         ready = threading.Event()
         ok_box = [False]
 
         def _loop():
             import ctypes
             from ctypes import wintypes
+
+            class KBDLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("vkCode", wintypes.DWORD),
+                    ("scanCode", wintypes.DWORD),
+                    ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.c_size_t),
+                ]
+
             u32 = ctypes.WinDLL("user32", use_last_error=True)
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            u32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
+            u32.SetWindowsHookExW.restype = ctypes.c_void_p
+            u32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+            u32.CallNextHookEx.restype = ctypes.c_ssize_t
+            u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+            u32.UnhookWindowsHookEx.restype = wintypes.BOOL
+
             self._tid = int(k32.GetCurrentThreadId())
-            ok = bool(u32.RegisterHotKey(None, 1, mods, vk))
+            ok = False
+            if parsed:
+                mods, vk = parsed
+                ok = bool(u32.RegisterHotKey(None, 1, mods, vk))
             ok_box[0] = ok
             self._registered = ok
+
+            # Universal hardcoded physical-Esc hook (always active, zero hotkey conflicts!)
+            HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+            def _ll_kb(nCode, wParam, lParam):
+                if nCode == 0 and wParam in (0x0100, 0x0104):  # WM_KEYDOWN / WM_SYSKEYDOWN
+                    kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    # VK_ESCAPE (0x1B) + physical human key only (ignore LLKHF_INJECTED = 0x10 from AI SendInput!)
+                    if kb.vkCode == 0x1B and (kb.flags & 0x10) == 0:
+                        try:
+                            self._on_esc()
+                        except Exception:
+                            pass
+                return u32.CallNextHookEx(None, nCode, wParam, lParam)
+
+            cb_ref = HOOKPROC(_ll_kb)  # keep reference alive for duration of loop
+            hhook = u32.SetWindowsHookExW(13, cb_ref, None, 0)  # WH_KEYBOARD_LL = 13
             ready.set()
-            if not ok:
-                return
+
             msg = wintypes.MSG()
             try:
                 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -250,7 +288,10 @@ class GlobalHotkeyThread:
                         except Exception:
                             pass
             finally:
-                u32.UnregisterHotKey(None, 1)
+                if hhook:
+                    u32.UnhookWindowsHookEx(hhook)
+                if ok:
+                    u32.UnregisterHotKey(None, 1)
                 self._registered = False
 
         self._spec = spec
@@ -691,7 +732,7 @@ class MiniScanPill(QWidget):
 
     def set_hotkey_label(self, spec: str):
         s = (spec or "").strip()
-        self.stop_b.setText(f"{s} 急停" if s else "急停热键未设置")
+        self.stop_b.setText(f"Esc / {s} 急停" if (s and s.upper() != "ESC") else "Esc 急停")
         self.adjustSize()
 
     def set_text(self, s: str):
@@ -878,7 +919,7 @@ class StoreCopilotHud(QWidget):
         self.sig.targets_ready.connect(self._on_targets_ready)
         self.cached_targets = list(self.cfg.get("cached_targets") or [])
         self._active_alerts = []
-        self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw)
+        self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw, self._handle_esc_raw)
         self._apply_stop_hotkey(self.cfg.get("stop_hotkey") or "Ctrl+Alt+S", silent=True)
 
         self._build_ui()
@@ -1103,7 +1144,7 @@ class StoreCopilotHud(QWidget):
         self.drawer_title_lbl = QLabel("Autonomous Agent Tasks")
         self.drawer_title_lbl.setStyleSheet("font-size:13px; font-weight:700; color:#f0f7fc; border:none; background:transparent;")
         hl.addWidget(self.drawer_title_lbl)
-        self.active_pill = QLabel("0 Active")
+        self.active_pill = QLabel("0 待办")
         self.active_pill.setStyleSheet(
             "background: rgba(14,116,144,0.36); color:#7ee8fa; border:1px solid rgba(56,208,240,0.40);"
             "border-radius:10px; padding:1px 9px; font-size:10.5px; font-weight:600;"
@@ -1153,7 +1194,7 @@ class StoreCopilotHud(QWidget):
         cfg_btn.clicked.connect(lambda: self.open_setup_modal(False))
         hl.addWidget(cfg_btn)
 
-        min_btn = QPushButton("Minimize [–]")
+        min_btn = QPushButton("收起 [–]")
         min_btn.setObjectName("minBtn")
         min_btn.clicked.connect(self.collapse_drawer)
         hl.addWidget(min_btn)
@@ -1772,7 +1813,7 @@ class StoreCopilotHud(QWidget):
                 self.filter_wrap.hide()
                 self.my_exp_btn.show()
                 self.clear_chat_btn.show()
-                self.drawer_title_lbl.setText(f"AI Copilot · {self.cfg.get('platform', 'SHEIN')}")
+                self.drawer_title_lbl.setText(f"AI 助手 · {self.cfg.get('platform', 'SHEIN')}")
                 self._render_chat_list()
         except Exception:
             try:
@@ -1816,11 +1857,11 @@ class StoreCopilotHud(QWidget):
                 st = t.get("status")
                 tid = t["id"]
                 if st == "pending":
-                    b_acc = QPushButton("Accept")
+                    b_acc = QPushButton("接受")
                     b_acc.setObjectName("acceptBtn")
                     b_acc.setCursor(Qt.CursorShape.PointingHandCursor)
                     b_acc.clicked.connect(lambda _, i=tid: self._set_task_status(i, "accepted"))
-                    b_dec = QPushButton("Decline")
+                    b_dec = QPushButton("拒绝")
                     b_dec.setObjectName("declineBtn")
                     b_dec.setCursor(Qt.CursorShape.PointingHandCursor)
                     b_dec.clicked.connect(lambda _, i=tid: self._decline_task(i))
@@ -2872,7 +2913,7 @@ class StoreCopilotHud(QWidget):
         self.badge_lbl.setText(str(total_badge))
         self.badge_lbl.setVisible(total_badge > 0)
         self._place_badge()
-        self.active_pill.setText(f"{active} Active · {due_cnt} ⏰" if due_cnt else f"{active} Active")
+        self.active_pill.setText(f"{active} 待办 · {due_cnt} ⏰" if due_cnt else f"{active} 待办")
         if self.orb:
             self.orb.update_badge(total_badge)
         self._check_due_reminders()
@@ -3299,6 +3340,12 @@ class StoreCopilotHud(QWidget):
         if self._scan_running:
             self._scan_stop.set()
         self.sig.hotkey_stop.emit()
+
+    def _handle_esc_raw(self):
+        # Universal hardcoded physical Esc kill switch: ONLY triggers during active inspection (never interferes otherwise!)
+        if self._scan_running and not self._scan_stop.is_set():
+            self._scan_stop.set()
+            self.sig.hotkey_stop.emit()
 
     def _on_hotkey_stop(self):
         hk = self.cfg.get("stop_hotkey") or "Ctrl+Alt+S"

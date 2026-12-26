@@ -802,6 +802,17 @@ def edit_task(tid: int, body: TaskEditBody):
     return {"ok": True}
 
 
+@app.delete("/api/tasks")
+def clear_all_tasks():
+    conn = get_conn()
+    cnt = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    conn.execute("DELETE FROM tasks")
+    conn.commit()
+    conn.close()
+    log_audit("clear_all_tasks", "tasks", f"清空全部任务共 {cnt} 条")
+    return {"ok": True, "deleted": cnt}
+
+
 @app.delete("/api/tasks/{tid}")
 def delete_task(tid: int):
     conn = get_conn()
