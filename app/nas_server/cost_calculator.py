@@ -400,20 +400,21 @@ def parse_latest_price_sheet(platform: str = "ALL") -> Dict[str, Any]:
 
 
 def get_platform_rule(platform: str) -> Dict[str, Any]:
-    """Editable platform economics rule (commission + shipping subsidy), maintained by the boss in Settings."""
+    """Editable platform economics rule (commission + shipping subsidy + login_url), maintained by the boss in Settings."""
     conn = get_conn()
     row = conn.execute(
-        "SELECT commission_rate, subsidy_threshold, subsidy_amount, rule_note FROM platforms WHERE UPPER(code)=UPPER(?)",
+        "SELECT commission_rate, subsidy_threshold, subsidy_amount, rule_note, COALESCE(login_url, '') AS login_url FROM platforms WHERE UPPER(code)=UPPER(?)",
         (platform,),
     ).fetchone()
     conn.close()
     if not row:
-        return {"commission_rate": 0.08, "subsidy_threshold": 0.0, "subsidy_amount": 0.0, "rule_note": ""}
+        return {"commission_rate": 0.08, "subsidy_threshold": 0.0, "subsidy_amount": 0.0, "rule_note": "", "login_url": ""}
     return {
         "commission_rate": float(row["commission_rate"] or 0.0),
         "subsidy_threshold": float(row["subsidy_threshold"] or 0.0),
         "subsidy_amount": float(row["subsidy_amount"] or 0.0),
         "rule_note": row["rule_note"] or "",
+        "login_url": (row["login_url"] or "").strip(),
     }
 
 
@@ -475,6 +476,14 @@ def build_inspection_context(platform: str, operator: str = "") -> Dict[str, Any
         "SELECT id, priority, title, status FROM tasks WHERE UPPER(platform)=UPPER(?) AND status IN ('pending','accepted','in_progress') ORDER BY id DESC LIMIT 20",
         (platform,),
     ).fetchall()
+    exec_task_rows = conn.execute(
+        """SELECT id, priority, title, mechanism, status, COALESCE(result_note,'') AS result_note,
+                  COALESCE(due_date,'') AS due_date, COALESCE(completed_at,'') AS completed_at
+           FROM tasks
+           WHERE UPPER(platform)=UPPER(?) AND status IN ('accepted','in_progress','done')
+           ORDER BY id DESC LIMIT 12""",
+        (platform,),
+    ).fetchall()
     rem_rows = conn.execute(
         "SELECT id, title, remind_at FROM reminders WHERE UPPER(platform)=UPPER(?) AND status='scheduled' ORDER BY remind_at ASC LIMIT 15",
         (platform,),
@@ -529,6 +538,7 @@ def build_inspection_context(platform: str, operator: str = "") -> Dict[str, Any
         },
         "platform_rule": get_platform_rule(platform),
         "open_tasks": [dict(r) for r in task_rows],
+        "recent_executed_tasks": [dict(r) for r in exec_task_rows],
         "scheduled_reminders": [dict(r) for r in rem_rows],
         "resource_docs": resource_catalog,
         "price_sheet": price_data,

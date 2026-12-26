@@ -72,6 +72,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QLayout,
     QLabel,
     QLineEdit,
     QMenu,
@@ -155,6 +156,12 @@ def load_config():
         changed = True
     if "prefer_incognito" not in cfg:
         cfg["prefer_incognito"] = False
+        changed = True
+    if "cached_targets" not in cfg:
+        cfg["cached_targets"] = []
+        changed = True
+    if "local_rdp_paths" not in cfg:
+        cfg["local_rdp_paths"] = {}
         changed = True
     if changed:
         save_config(cfg)
@@ -719,6 +726,7 @@ class DarkDialog(QDialog):
         self.setFixedWidth(410)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
         card = QFrame()
         card.setStyleSheet(
             "QFrame { background: #16222d; border: 1px solid rgba(68, 208, 238, 0.60); border-radius: 12px; }"
@@ -728,14 +736,17 @@ class DarkDialog(QDialog):
         self.lay.setSpacing(9)
         t_lbl = QLabel(title)
         t_lbl.setStyleSheet("color:#7ee8fa; font-size:13px; font-weight:700; border:none; background:transparent;")
+        t_lbl.setSizePolicy(t_lbl.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Maximum)
         self.lay.addWidget(t_lbl)
         if hint:
             h_lbl = QLabel(hint)
             h_lbl.setWordWrap(True)
             h_lbl.setStyleSheet("color:#9ab0c2; font-size:11.5px; border:none; background:transparent;")
+            h_lbl.setSizePolicy(h_lbl.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Maximum)
             self.lay.addWidget(h_lbl)
         self.content_lay = QVBoxLayout()
         self.content_lay.setSpacing(7)
+        self.content_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.lay.addLayout(self.content_lay)
         btn_row = QHBoxLayout()
         btn_row.addStretch()
@@ -771,6 +782,7 @@ class _HudSignals(QWidget):
     my_exps_ready = pyqtSignal(list)
     alert_sig = pyqtSignal(str, str)
     hotkey_stop = pyqtSignal()
+    targets_ready = pyqtSignal(list)
 
 
 class StoreCopilotHud(QWidget):
@@ -863,6 +875,8 @@ class StoreCopilotHud(QWidget):
         self.sig.my_exps_ready.connect(self._show_my_exps_dialog)
         self.sig.alert_sig.connect(self._show_styled_alert)
         self.sig.hotkey_stop.connect(self._on_hotkey_stop)
+        self.sig.targets_ready.connect(self._on_targets_ready)
+        self.cached_targets = list(self.cfg.get("cached_targets") or [])
         self._active_alerts = []
         self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw)
         self._apply_stop_hotkey(self.cfg.get("stop_hotkey") or "Ctrl+Alt+S", silent=True)
@@ -974,29 +988,17 @@ class StoreCopilotHud(QWidget):
         bh.addWidget(self.btn_chat)
 
         self.plat_cb = QComboBox()
-        self.plat_cb.setFixedWidth(92)
+        self.plat_cb.setFixedWidth(166)
+        self.plat_cb.setToolTip("选择店铺（或默认平台），末尾可管理店铺与启动环境（浏览器/紫鸟/VPS）")
         self._fill_platforms()
-        self.plat_cb.currentTextChanged.connect(self._on_platform_changed)
+        self.plat_cb.currentIndexChanged.connect(self._on_target_combo_changed)
         bh.addWidget(self.plat_cb)
 
         self.mod_cb = QComboBox()
-        self.mod_cb.setFixedWidth(136)
+        self.mod_cb.setFixedWidth(152)
         self.mod_cb.addItem("● 默认主模型", None)
         self.mod_cb.currentIndexChanged.connect(self._on_chat_model_changed)
         bh.addWidget(self.mod_cb)
-
-        self.incog_cb = QCheckBox("无痕")
-        self.incog_cb.setChecked(bool(self.cfg.get("prefer_incognito", False)))
-        self.incog_cb.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.incog_cb.setToolTip("勾选后：巡检找不到目标窗口时，自动启动无痕浏览器（不会打开有痕窗口）")
-        self.incog_cb.setStyleSheet(
-            "QCheckBox { color:#cbd5e1; font-size:11.5px; spacing:4px; background:transparent; border:none; padding:0 2px; }"
-            "QCheckBox::indicator { width:13px; height:13px; border-radius:3px; border:1px solid rgba(100,196,228,0.55); background:rgba(15,24,34,0.85); }"
-            "QCheckBox::indicator:checked { background:rgba(14,165,201,0.88); border-color:#67e8f9; }"
-            "QCheckBox:hover { color:#eaf2f8; }"
-        )
-        self.incog_cb.toggled.connect(self._on_incog_toggled)
-        bh.addWidget(self.incog_cb)
 
         div = QFrame()
         div.setFixedSize(1, 22)
@@ -2200,24 +2202,417 @@ class StoreCopilotHud(QWidget):
         st = "已连接 NAS" if self._online else ("接入码错误" if self._auth_error else "未连接 NAS")
         self.conn_dot.setToolTip(f"{st} · {self.cfg.get('operator','')} · {self.cfg.get('nas_url','')}（点击配置）")
 
+    def _mode_badge(self, t: dict) -> str:
+        m = (t.get("launch_mode") or "browser").lower()
+        if m == "ziniao":
+            return "紫鸟"
+        if m == "vps":
+            return "VPS"
+        return "无痕" if t.get("incognito") else "浏览器"
+
+    def _active_target(self) -> dict:
+        data = self.plat_cb.currentData() if hasattr(self, "plat_cb") else None
+        if isinstance(data, dict) and data.get("kind") == "target":
+            tid = data.get("id")
+            for t in (self.cached_targets or []):
+                if t.get("id") == tid:
+                    merged = dict(t)
+                    local_paths = self.cfg.get("local_rdp_paths") or {}
+                    merged["local_rdp_path"] = local_paths.get(str(tid), "")
+                    return merged
+        return {}
+
     def _fill_platforms(self):
         plats = self.cfg.get("cached_platforms") or DEFAULT_PLATFORMS
-        cur = self.cfg.get("platform") or plats[0]
+        targets = self.cached_targets if hasattr(self, "cached_targets") else (self.cfg.get("cached_targets") or [])
+        saved_tid = self.cfg.get("last_target_id")
+        cur_plat = self.cfg.get("platform") or plats[0]
+
         self.plat_cb.blockSignals(True)
         self.plat_cb.clear()
-        self.plat_cb.addItems(plats)
-        if cur in plats:
-            self.plat_cb.setCurrentText(cur)
+        selected_idx = -1
+        if targets:
+            for t in targets:
+                badge = self._mode_badge(t)
+                label = f"{t.get('name')} · {t.get('platform')} ({badge})"
+                self.plat_cb.addItem(label, {"kind": "target", "id": t.get("id"), "platform": t.get("platform")})
+                if saved_tid and t.get("id") == saved_tid:
+                    selected_idx = self.plat_cb.count() - 1
+        else:
+            self.plat_cb.addItem("请先添加店铺...", {"kind": "manage"})
+            selected_idx = 0
+        self.plat_cb.insertSeparator(self.plat_cb.count())
+        self.plat_cb.addItem("⚙ 管理店铺 / 巡检目标...", {"kind": "manage"})
+        self.plat_cb.addItem("🗓 本地巡检计划...", {"kind": "plan"})
+        if selected_idx >= 0:
+            self.plat_cb.setCurrentIndex(selected_idx)
+        elif self.plat_cb.count() > 0:
+            self.plat_cb.setCurrentIndex(0)
         self.plat_cb.blockSignals(False)
 
-    def _on_platform_changed(self, val: str):
-        if not val or val == self.cfg.get("platform"):
+    def _on_target_combo_changed(self, _idx: int):
+        data = self.plat_cb.currentData()
+        if not isinstance(data, dict):
             return
-        self.cfg["platform"] = val
+        if data.get("kind") == "manage":
+            self._fill_platforms()
+            self.open_targets_modal()
+            return
+        if data.get("kind") == "plan":
+            self._fill_platforms()
+            self.open_plan_modal()
+            return
+        new_plat = data.get("platform") or self.cfg.get("platform") or "SHEIN"
+        if data.get("kind") == "target":
+            self.cfg["last_target_id"] = data.get("id")
+        else:
+            self.cfg["last_target_id"] = None
+        changed_plat = new_plat != self.cfg.get("platform")
+        self.cfg["platform"] = new_plat
         save_config(self.cfg)
-        self._sync_nas_async()
-        if self.drawer_mode == "chat":
-            self._render_drawer()
+        if changed_plat:
+            self._sync_nas_async()
+            if self.drawer_mode == "chat":
+                self._render_drawer()
+
+    def _fetch_targets_async(self):
+        if not self.cfg.get("configured"):
+            return
+
+        def _w():
+            try:
+                with httpx.Client(timeout=6.0, trust_env=False) as c:
+                    r = c.get(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/targets",
+                        params={"device_id": self.cfg["device_id"]},
+                        headers=self._headers(),
+                    )
+                if r.status_code == 200:
+                    self.sig.targets_ready.emit(r.json().get("targets") or [])
+            except Exception:
+                pass
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _on_targets_ready(self, targets: list):
+        self.cached_targets = targets or []
+        self.cfg["cached_targets"] = self.cached_targets
+        save_config(self.cfg)
+        self._fill_platforms()
+
+    def open_targets_modal(self):
+        dlg = DarkDialog(
+            self,
+            "🏬 店铺 / 巡检目标管理",
+            "每条店铺独立设置平台与启动方式（本地浏览器 / 紫鸟 / VPS）。是否参与每日巡检请在「🗓 巡检计划」里统一维护。",
+            ok_text="关闭",
+            allow_cancel=False,
+        )
+        dlg.setFixedWidth(540)
+
+        top_bar = QHBoxLayout()
+        add_btn = QPushButton("＋ 新增店铺")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setStyleSheet(
+            "QPushButton { background:rgba(14,165,201,0.28); color:#e0f7fc; border:1px solid rgba(56,210,238,0.6);"
+            "border-radius:7px; padding:5px 12px; font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:rgba(14,165,201,0.45); }"
+        )
+        plan_btn = QPushButton("🗓 巡检计划")
+        plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        plan_btn.setStyleSheet(
+            "QPushButton { background:rgba(30,41,59,0.85); color:#bae6fd; border:1px solid rgba(100,196,228,0.4);"
+            "border-radius:7px; padding:5px 12px; font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:rgba(14,116,144,0.35); }"
+        )
+        plan_btn.clicked.connect(lambda: (self.open_plan_modal(), _render_rows()))
+        top_bar.addWidget(add_btn)
+        top_bar.addWidget(plan_btn)
+        top_bar.addStretch(1)
+        dlg.content_lay.addLayout(top_bar)
+
+        list_box = QVBoxLayout()
+        list_box.setSpacing(6)
+        dlg.content_lay.addLayout(list_box)
+
+        def _render_rows():
+            self._clear_layout_recursive(list_box)
+            if not self.cached_targets:
+                empty = QLabel("暂未配置店铺。点「＋ 新增店铺」添加后，胶囊里直接选店铺即可按对应环境巡检。")
+                empty.setWordWrap(True)
+                empty.setStyleSheet("color:#94a3b8; font-size:11.5px; padding:12px 4px; background:transparent; border:none;")
+                list_box.addWidget(empty)
+                return
+            for t in self.cached_targets:
+                row = QFrame()
+                row.setStyleSheet(
+                    "QFrame { background:rgba(15,24,34,0.82); border:1px solid rgba(90,150,185,0.28); border-radius:8px; }"
+                )
+                rh = QHBoxLayout(row)
+                rh.setContentsMargins(10, 7, 8, 7)
+                rh.setSpacing(8)
+                badge = self._mode_badge(t)
+                extra = ""
+                if t.get("launch_mode") == "ziniao" and t.get("ziniao_keyword"):
+                    extra = f" · 账号:{t['ziniao_keyword']}"
+                elif t.get("launch_mode") == "vps":
+                    extra = f" · {t.get('vps_tool','mstsc')}:{t.get('vps_target','')}"
+                plan_s = "✓计划" if t.get("in_plan") else "暂不巡"
+                info = QLabel(f"<b>{t.get('name')}</b>  <span style='color:#67e8f9;'>{t.get('platform')}</span> · {badge}{extra} · <span style='color:{'#4ade80' if t.get('in_plan') else '#94a3b8'};'>{plan_s}</span>")
+                info.setStyleSheet("color:#eaf2f8; font-size:11.5px; border:none; background:transparent;")
+                rh.addWidget(info, 1)
+
+                eb = QPushButton("编辑")
+                eb.setCursor(Qt.CursorShape.PointingHandCursor)
+                eb.setStyleSheet("QPushButton { background:rgba(56,210,238,0.14); color:#bae6fd; border:1px solid rgba(56,210,238,0.35); border-radius:5px; padding:3px 9px; font-size:11px; }")
+                eb.clicked.connect(lambda _=False, item=t: (_edit(item), _render_rows()))
+                rh.addWidget(eb)
+
+                db = QPushButton("删除")
+                db.setCursor(Qt.CursorShape.PointingHandCursor)
+                db.setStyleSheet("QPushButton { background:rgba(220,38,38,0.18); color:#fca5a5; border:1px solid rgba(248,113,113,0.4); border-radius:5px; padding:3px 9px; font-size:11px; }")
+                db.clicked.connect(lambda _=False, tid=t.get("id"): (_delete(tid), _render_rows()))
+                rh.addWidget(db)
+                list_box.addWidget(row)
+
+        def _delete(tid):
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    c.delete(f"{self.cfg['nas_url'].rstrip('/')}/api/targets/{tid}", headers=self._headers())
+            except Exception:
+                pass
+            self.cached_targets = [x for x in self.cached_targets if x.get("id") != tid]
+            self.cfg["cached_targets"] = self.cached_targets
+            (self.cfg.get("local_rdp_paths") or {}).pop(str(tid), None)
+            if self.cfg.get("last_target_id") == tid:
+                self.cfg["last_target_id"] = None
+            save_config(self.cfg)
+            self._fill_platforms()
+
+        def _edit(existing=None):
+            ed = DarkDialog(dlg, "编辑店铺" if existing else "新增店铺 / 巡检目标", "根据启动方式填写对应参数，仅「本地 .rdp 路径」保留在本机。", ok_text="保存")
+            ed.setFixedWidth(450)
+            i_name = QLineEdit((existing or {}).get("name") or "")
+            i_name.setPlaceholderText("店铺名称（如：US-01 / 美区1店）")
+            i_plat = QComboBox()
+            plats = self.cfg.get("cached_platforms") or DEFAULT_PLATFORMS
+            i_plat.addItems(plats)
+            if existing and existing.get("platform") in plats:
+                i_plat.setCurrentText(existing["platform"])
+            i_mode = QComboBox()
+            i_mode.addItem("本地浏览器", "browser")
+            i_mode.addItem("紫鸟防关联", "ziniao")
+            i_mode.addItem("VPS 远程桌面", "vps")
+            cur_mode = (existing or {}).get("launch_mode") or "browser"
+            mi = i_mode.findData(cur_mode)
+            if mi >= 0:
+                i_mode.setCurrentIndex(mi)
+
+            # Browser panel
+            w_br = QWidget()
+            lb = QVBoxLayout(w_br)
+            lb.setContentsMargins(0, 0, 0, 0)
+            lb.setSpacing(6)
+            i_incog = QCheckBox("以无痕模式启动（Chrome 无痕 / Edge InPrivate）")
+            i_incog.setChecked(bool((existing or {}).get("incognito")))
+            i_incog.setStyleSheet(
+                "QCheckBox { color:#cbd5e1; font-size:12px; spacing:6px; background:transparent; border:none; }"
+                "QCheckBox::indicator { width:14px; height:14px; border-radius:3px; border:1px solid rgba(100,196,228,0.65); background:rgba(15,24,34,0.9); }"
+                "QCheckBox::indicator:checked { background:rgba(14,165,201,0.9); border-color:#67e8f9; }"
+            )
+            i_url = QLineEdit((existing or {}).get("custom_url") or "")
+            i_url.setPlaceholderText("自定义后台地址（留空则自动继承平台 login_url）")
+            lb.addWidget(i_incog)
+            lb.addWidget(i_url)
+
+            # ZiNiao panel
+            w_zn = QWidget()
+            lz = QVBoxLayout(w_zn)
+            lz.setContentsMargins(0, 0, 0, 0)
+            i_zn = QLineEdit((existing or {}).get("ziniao_keyword") or "")
+            i_zn.setPlaceholderText("紫鸟账号 / 服务器名称关键词（如：AMZ-01）")
+            lz.addWidget(i_zn)
+
+            # VPS panel
+            w_vp = QWidget()
+            lv = QVBoxLayout(w_vp)
+            lv.setContentsMargins(0, 0, 0, 0)
+            lv.setSpacing(6)
+            i_vtool = QComboBox()
+            i_vtool.addItem("Windows 远程桌面 (mstsc)", "mstsc")
+            i_vtool.addItem("向日葵 (Sunlogin)", "sunlogin")
+            i_vtool.addItem("ToDesk", "todesk")
+            i_vtool.addItem("其他远程工具", "other")
+            vi = i_vtool.findData((existing or {}).get("vps_tool") or "mstsc")
+            if vi >= 0:
+                i_vtool.setCurrentIndex(vi)
+            i_vtgt = QLineEdit((existing or {}).get("vps_target") or "")
+            i_vtgt.setPlaceholderText("远端窗口名 / 设备名关键词（如：AWS-EU-02）")
+            rdp_row = QHBoxLayout()
+            local_map = self.cfg.get("local_rdp_paths") or {}
+            i_rdp = QLineEdit(local_map.get(str((existing or {}).get("id") or ""), ""))
+            i_rdp.setPlaceholderText("本地 .rdp / 快捷方式路径（仅存本机，不上传）")
+            b_rdp = QPushButton("浏览")
+            b_rdp.setStyleSheet("QPushButton { background:rgba(56,210,238,0.16); color:#bae6fd; border:1px solid rgba(56,210,238,0.4); border-radius:6px; padding:4px 10px; font-size:11px; }")
+            b_rdp.clicked.connect(lambda: (lambda p: i_rdp.setText(p) if p else None)(QFileDialog.getOpenFileName(ed, "选择本地远程连接文件", "", "RDP/Shortcut (*.rdp *.lnk *.exe);;All (*.*)")[0]))
+            rdp_row.addWidget(i_rdp, 1)
+            rdp_row.addWidget(b_rdp)
+            lv.addWidget(i_vtool)
+            lv.addWidget(i_vtgt)
+            lv.addLayout(rdp_row)
+
+            def _sync_mode_panels():
+                m = i_mode.currentData()
+                w_br.setVisible(m == "browser")
+                w_zn.setVisible(m == "ziniao")
+                w_vp.setVisible(m == "vps")
+                ed.layout().invalidate()
+                ed.layout().activate()
+                ed.adjustSize()
+                QTimer.singleShot(0, ed.adjustSize)
+
+            i_mode.currentIndexChanged.connect(_sync_mode_panels)
+            _sync_mode_panels()
+
+            ed.content_lay.addWidget(i_name)
+            ed.content_lay.addWidget(i_plat)
+            ed.content_lay.addWidget(i_mode)
+            ed.content_lay.addWidget(w_br)
+            ed.content_lay.addWidget(w_zn)
+            ed.content_lay.addWidget(w_vp)
+            ed.layout().activate()
+            ed.adjustSize()
+
+            if ed.exec() != QDialog.DialogCode.Accepted:
+                return
+            nm = i_name.text().strip()
+            if not nm:
+                self.show_toast("⚠️ 请填写店铺名称")
+                return
+            payload = {
+                "device_id": self.cfg["device_id"],
+                "operator": self.cfg.get("operator") or "",
+                "name": nm,
+                "platform": i_plat.currentText(),
+                "launch_mode": i_mode.currentData(),
+                "incognito": 1 if i_incog.isChecked() else 0,
+                "custom_url": i_url.text().strip(),
+                "ziniao_keyword": i_zn.text().strip(),
+                "vps_tool": i_vtool.currentData(),
+                "vps_target": i_vtgt.text().strip(),
+                "in_plan": int((existing or {}).get("in_plan", 0)),
+            }
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    if existing and existing.get("id"):
+                        r = c.patch(f"{self.cfg['nas_url'].rstrip('/')}/api/targets/{existing['id']}", headers=self._headers(), json=payload)
+                    else:
+                        r = c.post(f"{self.cfg['nas_url'].rstrip('/')}/api/targets", headers=self._headers(), json=payload)
+                if r.status_code == 200 and r.json().get("target"):
+                    saved = r.json()["target"]
+                    if existing and existing.get("id"):
+                        self.cached_targets = [saved if x.get("id") == saved["id"] else x for x in self.cached_targets]
+                    else:
+                        self.cached_targets.append(saved)
+                    self.cfg.setdefault("local_rdp_paths", {})[str(saved["id"])] = i_rdp.text().strip()
+                    self.cfg["cached_targets"] = self.cached_targets
+                    self.cfg["last_target_id"] = saved["id"]
+                    self.cfg["platform"] = saved["platform"]
+                    save_config(self.cfg)
+                    self._fill_platforms()
+                    self.show_toast(f"✅ 已保存店铺：{saved['name']}")
+                else:
+                    self.show_toast("⚠️ 保存店铺失败，请检查网络连接")
+            except Exception as e:
+                self.show_toast(f"⚠️ 保存异常：{e}")
+
+        add_btn.clicked.connect(lambda: (_edit(None), _render_rows()))
+        _render_rows()
+        dlg.exec()
+
+    def open_plan_modal(self):
+        """Dedicated Local Patrol Plan Manager: pull stores IN or kick stores OUT in one clear view."""
+        dlg = DarkDialog(
+            self,
+            "🗓 本地巡检计划",
+            "把需要巡检的店铺拉进来，不需要巡检的（如筹备期新店）直接剔除。只维护这一张表，不会忘记。",
+            ok_text="关闭",
+            allow_cancel=False,
+        )
+        dlg.setFixedWidth(520)
+
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        dlg.content_lay.addLayout(box)
+
+        def _toggle_plan(item: dict, val: int):
+            try:
+                with httpx.Client(timeout=8.0, trust_env=False) as c:
+                    r = c.patch(
+                        f"{self.cfg['nas_url'].rstrip('/')}/api/targets/{item['id']}",
+                        headers=self._headers(),
+                        json={"in_plan": val},
+                    )
+                if r.status_code == 200 and r.json().get("target"):
+                    saved = r.json()["target"]
+                    self.cached_targets = [saved if x.get("id") == saved["id"] else x for x in self.cached_targets]
+                    self.cfg["cached_targets"] = self.cached_targets
+                    save_config(self.cfg)
+            except Exception as e:
+                self.show_toast(f"⚠️ 更新失败：{e}")
+            _render()
+
+        def _render():
+            self._clear_layout_recursive(box)
+            in_list = [t for t in self.cached_targets if t.get("in_plan")]
+            out_list = [t for t in self.cached_targets if not t.get("in_plan")]
+
+            h1 = QLabel(f"✅ 已在计划中（{len(in_list)}）")
+            h1.setStyleSheet("color:#4ade80; font-size:12px; font-weight:700; background:transparent; border:none; padding-top:4px;")
+            box.addWidget(h1)
+            if not in_list:
+                e1 = QLabel("（空，从下方把要巡检的店铺拉进来）")
+                e1.setStyleSheet("color:#64748b; font-size:11px; background:transparent; border:none; padding-left:4px;")
+                box.addWidget(e1)
+            for t in in_list:
+                r = QFrame()
+                r.setStyleSheet("QFrame { background:rgba(20,40,36,0.68); border:1px solid rgba(74,222,128,0.35); border-radius:8px; }")
+                rh = QHBoxLayout(r)
+                rh.setContentsMargins(10, 6, 8, 6)
+                lbl = QLabel(f"<b>{t.get('name')}</b> · <span style='color:#67e8f9;'>{t.get('platform')}</span> ({self._mode_badge(t)})")
+                lbl.setStyleSheet("color:#eaf2f8; font-size:11.5px; border:none; background:transparent;")
+                rm = QPushButton("剔除")
+                rm.setCursor(Qt.CursorShape.PointingHandCursor)
+                rm.setStyleSheet("QPushButton { background:rgba(220,38,38,0.18); color:#fca5a5; border:1px solid rgba(248,113,113,0.4); border-radius:5px; padding:2px 9px; font-size:11px; }")
+                rm.clicked.connect(lambda _=False, it=t: _toggle_plan(it, 0))
+                rh.addWidget(lbl, 1)
+                rh.addWidget(rm)
+                box.addWidget(r)
+
+            h2 = QLabel(f"📦 未加入计划（{len(out_list)}）")
+            h2.setStyleSheet("color:#94a3b8; font-size:12px; font-weight:700; background:transparent; border:none; padding-top:8px;")
+            box.addWidget(h2)
+            if not out_list:
+                e2 = QLabel("（空，所有店铺都已加入计划）")
+                e2.setStyleSheet("color:#64748b; font-size:11px; background:transparent; border:none; padding-left:4px;")
+                box.addWidget(e2)
+            for t in out_list:
+                r = QFrame()
+                r.setStyleSheet("QFrame { background:rgba(15,24,34,0.82); border:1px solid rgba(90,150,185,0.28); border-radius:8px; }")
+                rh = QHBoxLayout(r)
+                rh.setContentsMargins(10, 6, 8, 6)
+                lbl = QLabel(f"<b>{t.get('name')}</b> · <span style='color:#67e8f9;'>{t.get('platform')}</span> ({self._mode_badge(t)})")
+                lbl.setStyleSheet("color:#cbd5e1; font-size:11.5px; border:none; background:transparent;")
+                addb = QPushButton("＋ 加入计划")
+                addb.setCursor(Qt.CursorShape.PointingHandCursor)
+                addb.setStyleSheet("QPushButton { background:rgba(14,165,201,0.25); color:#bae6fd; border:1px solid rgba(56,210,238,0.5); border-radius:5px; padding:2px 9px; font-size:11px; }")
+                addb.clicked.connect(lambda _=False, it=t: _toggle_plan(it, 1))
+                rh.addWidget(lbl, 1)
+                rh.addWidget(addb)
+                box.addWidget(r)
+
+        _render()
+        dlg.exec()
 
     def show_toast(self, msg: str, ms: int = 3000):
         self.toast_lbl.setText(msg)
@@ -2375,6 +2770,7 @@ class StoreCopilotHud(QWidget):
             if plats:
                 self.cfg["cached_platforms"] = plats
                 self._fill_platforms()
+            self._fetch_targets_async()
             if data.get("bound_operator") and data["bound_operator"] != self.cfg.get("operator"):
                 self.cfg["operator"] = data["bound_operator"]
                 save_config(self.cfg)
@@ -2843,7 +3239,8 @@ class StoreCopilotHud(QWidget):
 
         chat_mid = self.mod_cb.currentData()
         model_name = self.mod_cb.currentText()
-        prefer_incog = bool(self.incog_cb.isChecked())
+        active_target = self._active_target()
+        prefer_incog = bool(active_target.get("incognito")) if active_target else bool(self.cfg.get("prefer_incognito", False))
 
         def _prog(msg: str, step: int = 0, total: int = 0):
             self.sig.scan_progress.emit(step, total, msg)
@@ -2879,6 +3276,7 @@ class StoreCopilotHud(QWidget):
                     before_capture=_hide_cap,
                     after_capture=_show_cap,
                     prefer_incognito=prefer_incog,
+                    target=active_target or None,
                 )
             except Exception as e:
                 res = {"ok": False, "reply": f"巡检异常：{e}"}
@@ -3146,6 +3544,8 @@ class StoreCopilotHud(QWidget):
             )
             act_show = QAction("显示 / 重置悬浮球位置", self)
             act_show.triggered.connect(self._reset_orb_home)
+            act_targets = QAction("🏬 管理店铺 / 巡检目标", self)
+            act_targets.triggered.connect(self.open_targets_modal)
             act_cfg = QAction("⚙ 连接配置 (NAS)", self)
             act_cfg.triggered.connect(lambda: self.open_setup_modal(False))
             act_auto = QAction("开机自动启动", self)
@@ -3155,6 +3555,7 @@ class StoreCopilotHud(QWidget):
             act_quit = QAction("退出 StoreCopilot", self)
             act_quit.triggered.connect(self.close_app)
             menu.addAction(act_show)
+            menu.addAction(act_targets)
             menu.addAction(act_cfg)
             menu.addAction(act_auto)
             menu.addSeparator()

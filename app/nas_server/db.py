@@ -169,14 +169,18 @@ def init_db():
 
     _add_col("tasks", "result_note", "TEXT DEFAULT ''")
     _add_col("tasks", "completed_at", "TEXT DEFAULT ''")
+    _add_col("tasks", "scan_id", "INTEGER DEFAULT 0")
     _add_col("scan_runs", "steps_json", "TEXT DEFAULT '[]'")
     _add_col("scan_runs", "added_tasks", "INTEGER DEFAULT 0")
     _add_col("scan_runs", "added_reminders", "INTEGER DEFAULT 0")
     _add_col("scan_runs", "model_name", "TEXT DEFAULT ''")
+    _add_col("scan_runs", "launch_mode", "TEXT DEFAULT ''")
+    _add_col("patrol_targets", "memory_json", "TEXT DEFAULT '{}'")
     _add_col("platforms", "commission_rate", "REAL DEFAULT 0.08")
     _add_col("platforms", "subsidy_threshold", "REAL DEFAULT 0")
     _add_col("platforms", "subsidy_amount", "REAL DEFAULT 0")
     _add_col("platforms", "rule_note", "TEXT DEFAULT ''")
+    _add_col("platforms", "login_url", "TEXT DEFAULT ''")
     _add_col("experiences", "status_note", "TEXT DEFAULT ''")
     _add_col("experiences", "exp_kind", "TEXT DEFAULT 'soft'")          # 'hard' (@经验 / 老板录入) | 'soft' (聊天自动提炼)
     _add_col("experiences", "scope", "TEXT DEFAULT 'company'")          # 'company' (全员共享) | 'personal' (仅本人)
@@ -186,6 +190,26 @@ def init_db():
     _add_col("llm_models", "price_input_per_1m", "REAL DEFAULT 0")
     _add_col("llm_models", "price_output_per_1m", "REAL DEFAULT 0")
     _add_col("token_usage", "cost_est", "REAL DEFAULT 0")
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS patrol_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id TEXT DEFAULT '',
+        operator TEXT DEFAULT '',
+        name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        launch_mode TEXT DEFAULT 'browser',   -- browser | ziniao | vps
+        incognito INTEGER DEFAULT 0,          -- for browser mode
+        custom_url TEXT DEFAULT '',           -- optional override of platform login_url
+        ziniao_keyword TEXT DEFAULT '',       -- exact account/server keyword inside ZiNiao
+        vps_tool TEXT DEFAULT 'mstsc',        -- mstsc | sunlogin | todesk | other
+        vps_target TEXT DEFAULT '',           -- remote desktop window title / device keyword
+        in_plan INTEGER DEFAULT 1,            -- operator decides whether store joins local patrol plan
+        sort_order INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_logs (

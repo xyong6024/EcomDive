@@ -220,6 +220,45 @@ def _find_edge_exe() -> Optional[str]:
     return None
 
 
+def _launch_vps_target(vps_tool: str = "mstsc", vps_target: str = "", local_path: str = "") -> Optional[str]:
+    """Launch a local remote-desktop client or .rdp/.lnk shortcut for VPS inspection."""
+    import os
+    lp = (local_path or "").strip()
+    if lp and Path(lp).exists():
+        try:
+            os.startfile(lp)
+            return f"已启动本地远程快捷方式：{Path(lp).name}"
+        except Exception:
+            pass
+    tool = (vps_tool or "mstsc").lower().strip()
+    if tool == "mstsc":
+        cmd = ["mstsc.exe"]
+        if vps_target and "." in vps_target:
+            cmd.append(f"/v:{vps_target.strip()}")
+        try:
+            subprocess.Popen(cmd)
+            return "已启动 Windows 远程桌面 (mstsc)"
+        except Exception:
+            pass
+    elif tool in ("sunlogin", "向日葵"):
+        for p in (
+            r"C:\Program Files\Oray\SunLogin\SunloginClient\SunloginClient.exe",
+            r"C:\Program Files (x86)\Oray\SunLogin\SunloginClient\SunloginClient.exe",
+        ):
+            if Path(p).exists():
+                subprocess.Popen([p])
+                return "已启动向日葵远程控制"
+    elif tool == "todesk":
+        for p in (
+            r"C:\Program Files\ToDesk\ToDesk.exe",
+            r"C:\Program Files (x86)\ToDesk\ToDesk.exe",
+        ):
+            if Path(p).exists():
+                subprocess.Popen([p])
+                return "已启动 ToDesk"
+    return None
+
+
 def _open_url_normal(url: str):
     """Open a regular browser window/tab (reuses normal Chrome/Edge login sessions)."""
     if not url or not url.startswith(("http://", "https://")):
@@ -233,7 +272,7 @@ def _open_url_normal(url: str):
 
 SAFE_HOTKEYS = {
     "esc", "escape", "ctrl+t", "ctrl+tab", "ctrl+shift+tab", "alt+tab",
-    "pgdn", "pgup", "pagedown", "pageup", "f5", "ctrl+r", "ctrl+l",
+    "alt+left", "alt+right", "pgdn", "pgup", "pagedown", "pageup", "f5", "ctrl+r", "ctrl+l",
 }
 
 
@@ -354,11 +393,14 @@ def _auth_headers(access_code: str = "") -> Dict[str, str]:
     return {"X-Access-Code": access_code} if access_code else {}
 
 
-def _fetch_nas_context(client: httpx.Client, nas_url: str, platform: str, operator: str, headers: Dict[str, str]) -> Dict[str, Any]:
+def _fetch_nas_context(client: httpx.Client, nas_url: str, platform: str, operator: str, headers: Dict[str, str], target_id: Optional[int] = None) -> Dict[str, Any]:
     try:
+        params: Dict[str, Any] = {"platform": platform, "operator": operator}
+        if target_id:
+            params["target_id"] = int(target_id)
         r = client.get(
             f"{nas_url.rstrip('/')}/api/inspection/context",
-            params={"platform": platform, "operator": operator},
+            params=params,
             headers=headers,
             timeout=15.0,
         )
@@ -366,7 +408,32 @@ def _fetch_nas_context(client: httpx.Client, nas_url: str, platform: str, operat
             return r.json()
     except Exception:
         pass
-    return {"experiences": [], "open_tasks": [], "scheduled_reminders": [], "price_sheet": {}, "lingxing_3pl": {}, "scan_limits": {}}
+    return {"experiences": [], "open_tasks": [], "scheduled_reminders": [], "price_sheet": {}, "lingxing_3pl": {}, "scan_limits": {}, "store_memory": {}}
+
+
+def _format_store_memory(mem: Dict[str, Any]) -> str:
+    """Format L1 identity + L2 last snapshot + L3 active reasoning cases cleanly for AI continuity."""
+    if not isinstance(mem, dict) or not mem:
+        return "（本店铺尚无历史记忆，本次为首次建立 L1 身份、L2 首页快照与 L3 运营议题推演本）"
+    lines = []
+    ident = mem.get("identity")
+    if ident:
+        lines.append(f"• [L1 静态身份] {json.dumps(ident, ensure_ascii=False) if isinstance(ident, dict) else ident}")
+    snap = mem.get("last_snapshot")
+    if snap:
+        lines.append(f"• [L2 上次首页与状态快照（用于增量对比，如发现下架/驳回/待单数变化立即深查）] {json.dumps(snap, ensure_ascii=False) if isinstance(snap, dict) else snap}")
+    nf = (mem.get("next_focus") or "").strip()
+    if nf:
+        lines.append(f"• [L3 交接班优先深挖方向] {nf}")
+    cases = mem.get("active_cases") or []
+    if cases:
+        lines.append("• [L3 进行中的运营议题推演本（每天巡检都要追踪今日切片趋势：提前起量就推进、明显恶化就回滚止损、平稳则追加切片不瞎折腾）]")
+        for c in cases[:8]:
+            if isinstance(c, dict):
+                lines.append("  - " + json.dumps(c, ensure_ascii=False)[:420])
+            else:
+                lines.append(f"  - {str(c)[:300]}")
+    return "\n".join(lines) if lines else "（尚无历史记忆）"
 
 
 def _format_resource_catalog(docs: List[Dict[str, Any]]) -> str:
@@ -434,6 +501,7 @@ def run_quick_scan(
     before_capture: Optional[Callable[[], None]] = None,
     after_capture: Optional[Callable[[], None]] = None,
     prefer_incognito: bool = False,
+    target: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Full Autonomous Physical-Mouse Read-Only Inspection Loop:
@@ -461,11 +529,22 @@ def run_quick_scan(
 
     base = nas_url.rstrip("/")
     headers = _auth_headers(access_code)
+    tgt = dict(target) if isinstance(target, dict) else {}
+    launch_mode = (tgt.get("launch_mode") or "").strip().lower()
+    if launch_mode not in ("browser", "ziniao", "vps"):
+        launch_mode = "ziniao" if platform.upper() in ZINIAO_PLATFORMS else "browser"
+    if tgt:
+        prefer_incognito = bool(tgt.get("incognito"))
+    ziniao_kw = (tgt.get("ziniao_keyword") or "").strip()
+    vps_tool = (tgt.get("vps_tool") or "mstsc").strip()
+    vps_target = (tgt.get("vps_target") or "").strip()
+    local_rdp_path = (tgt.get("local_rdp_path") or "").strip()
+    custom_url = (tgt.get("custom_url") or "").strip()
     principles = PLATFORM_PRINCIPLES.get(platform.upper(), DEFAULT_PRINCIPLES)
     observations: List[str] = []
     queried_docs_results: List[Dict[str, Any]] = []
     steps_log: List[Dict[str, Any]] = []
-    detected_store = (store_name or "").strip()
+    detected_store = (store_name or tgt.get("name") or "").strip()
     scan_id: Optional[int] = None
     scan_status = "failed"
     final_summary = ""
@@ -498,7 +577,17 @@ def run_quick_scan(
         with httpx.Client(timeout=75.0, trust_env=False) as client:
             # ── Phase A: Hydrate live NAS truth + editable limits + dynamic resource catalog ──
             emit(f"正在连接 NAS 同步 {platform} 经验库、资料库表结构与巡检上限...", 0, total_steps)
-            ctx = _fetch_nas_context(client, base, platform, operator, headers)
+            target_id = tgt.get("id")
+            ctx = _fetch_nas_context(client, base, platform, operator, headers, target_id=target_id)
+            store_memory = ctx.get("store_memory") or {}
+            memory_block = _format_store_memory(store_memory)
+            recent_exec = ctx.get("recent_executed_tasks") or []
+            exec_audit_block = "\n".join(
+                f"- [#{t['id']} {t.get('status')}] {t.get('title')} | 要求:{(t.get('mechanism') or '')[:90]}"
+                + (f" | 运营备注:{t['result_note'][:90]}" if t.get("result_note") else " | （运营未留备注）")
+                + (f" | 完成于:{t['completed_at']}" if t.get("completed_at") else f" | 日期:{t.get('due_date','')}")
+                for t in recent_exec[:10]
+            ) or "（近期无已接单/已完成待核验任务）"
             limits = ctx.get("scan_limits") or {}
             total_steps = int(max_steps or limits.get("max_steps") or 25)
             time_budget_min = int(max_minutes or limits.get("max_minutes") or 20)
@@ -513,6 +602,7 @@ def run_quick_scan(
                         "platform": platform,
                         "store_name": detected_store or "待自动识别",
                         "model_name": model_name,
+                        "launch_mode": launch_mode,
                     },
                     timeout=10.0,
                 )
@@ -536,6 +626,15 @@ def run_quick_scan(
             exp_block = "\n".join(
                 f"- [{e.get('platform')}/{e.get('category')}] {e.get('rule_text')}" for e in exps
             ) or "（暂无沉淀经验）"
+
+            plat_login_url = (plat_rule.get("login_url") or "").strip() if plat_rule else ""
+            login_url = custom_url or plat_login_url
+            login_url_line = (
+                f"【当前目标/平台已配置后台地址（优先直达，省去搜索步数）】{login_url}\n"
+                f"如果当前桌面未看到该卖家后台窗口，请直接用 action='open_url' 打开上述地址（无需先去搜索引擎搜入口）；仅当该地址无法访问时再自行搜索替代入口。"
+                if (login_url and launch_mode == "browser")
+                else ""
+            )
 
             rule_line = ""
             if plat_rule:
@@ -568,19 +667,70 @@ def run_quick_scan(
                 total_steps,
             )
 
-            is_ziniao = platform.upper() in ZINIAO_PLATFORMS
+            is_ziniao = launch_mode == "ziniao"
+            is_vps = launch_mode == "vps"
             if is_ziniao:
-                browser_note = "【紫鸟环境提示】该平台运行在紫鸟防关联浏览器内，切勿使用 open_incognito 打开本机普通 Chrome 查前台（IP/邮编会失真），请在当前紫鸟浏览器内新开标签页只读查看。"
+                kw_hint = f"目标账号/服务器关键词为「{ziniao_kw}」，**严禁启动或操作其他账号/服务器**！" if ziniao_kw else ""
+                browser_note = (
+                    f"【紫鸟模式】当前店铺运行在紫鸟防关联浏览器内。{kw_hint}"
+                    "如果该店铺窗口已打开请直接使用；未打开请在紫鸟客户端中找到对应账号启动。"
+                    "切勿使用 open_url / open_incognito 打开本机普通 Chrome（IP/指纹会失真）！"
+                )
+            elif is_vps:
+                vt_hint = f"（工具：{vps_tool}，目标窗口/设备：{vps_target or '请识别远程桌面窗口'}）"
+                browser_note = (
+                    f"【VPS 远程模式】当前店铺运行在远程桌面/云电脑内{vt_hint}。"
+                    "如果远程窗口已连接请直接在远端画面里操作；"
+                    "**严禁在本机使用 open_url / open_incognito 打开本地浏览器！**"
+                )
             elif prefer_incognito:
-                browser_note = "【无痕模式已勾选】找不到目标窗口需要新开浏览器时，请务必使用无痕浏览器（open_incognito；调用 open_url 也会自动以无痕窗口启动）。"
+                browser_note = "【本地无痕浏览器模式】如果目标后台窗口已打开请直接使用；未打开则使用无痕浏览器启动（open_incognito；调用 open_url 也会自动以无痕窗口启动）。"
             else:
-                browser_note = "如需新开浏览器进入后台可使用 action='open_url'；如需无偏见查看前台竞品/帮助文档，可使用 action='open_incognito' 并提供 URL。"
+                browser_note = "【本地常规浏览器模式】如果目标后台窗口已打开请直接使用；未打开则使用 action='open_url' 启动常规浏览器打开后台地址。"
 
-            # ── Phase A.5: Automatically find & pull target seller browser window to foreground! ──
-            focused_title = _focus_target_window(platform)
-            if focused_title:
-                emit(f"已自动切到目标窗口：{focused_title[:28]}", 0, total_steps)
-                observations.append(f"[自动切窗] 已将浏览器窗口「{focused_title}」置顶最大化")
+            # ── Phase A.5: Smart attach-if-open, else launch per target mode ──
+            if is_ziniao:
+                focused_title = _focus_target_window(platform, ziniao_kw) if ziniao_kw else _focus_target_window(platform, "紫鸟")
+                if focused_title:
+                    emit(f"已切到紫鸟窗口：{focused_title[:28]}", 0, total_steps)
+                    observations.append(f"[环境切窗:紫鸟] 已置顶「{focused_title}」")
+                else:
+                    fallback_z = _focus_target_window(platform, "紫鸟") or _focus_target_window(platform, "superbrowser")
+                    if fallback_z:
+                        emit(f"已切到紫鸟客户端：{fallback_z[:28]}", 0, total_steps)
+                        observations.append(f"[环境切窗:紫鸟] 未直接看到目标店铺窗，已置顶紫鸟客户端「{fallback_z}」")
+            elif is_vps:
+                vps_aliases = [vps_target] if vps_target else []
+                vps_aliases.extend({"sunlogin": ["向日葵", "sunlogin"], "todesk": ["todesk"], "mstsc": ["远程桌面", "remote desktop"]}.get(vps_tool.lower(), []))
+                focused_title = None
+                for alias in vps_aliases:
+                    if alias:
+                        focused_title = _focus_target_window(platform, alias)
+                        if focused_title:
+                            break
+                if focused_title:
+                    emit(f"已切到 VPS 窗口：{focused_title[:28]}", 0, total_steps)
+                    observations.append(f"[环境切窗:VPS] 已置顶远程窗口「{focused_title}」")
+                else:
+                    launched = _launch_vps_target(vps_tool, vps_target, local_rdp_path)
+                    if launched:
+                        emit(launched, 0, total_steps)
+                        observations.append(f"[环境启动:VPS] {launched}")
+                        _wait_for_screen_settle(min_wait=1.0, max_wait=4.0, stop_check=should_stop)
+            else:
+                focused_title = _focus_target_window(platform)
+                if focused_title:
+                    emit(f"已切到目标窗口：{focused_title[:28]}", 0, total_steps)
+                    observations.append(f"[环境切窗:浏览器] 已置顶「{focused_title}」")
+                elif login_url:
+                    if prefer_incognito:
+                        emit(f"启动无痕浏览器直达：{login_url[:36]}", 0, total_steps)
+                        _open_incognito_url(login_url)
+                    else:
+                        emit(f"启动浏览器直达：{login_url[:36]}", 0, total_steps)
+                        _open_url_normal(login_url)
+                    observations.append(f"[环境启动:浏览器] 未发现已开窗口，已直接打开 {login_url}（无痕={prefer_incognito}）")
+                    _wait_for_screen_settle(min_wait=1.2, max_wait=4.8, stop_check=should_stop)
 
             # ── Phase B: Autonomous Hand-Eye Decision Loop (auto-detects store_name + can query ANY doc!) ──
             hand_eye_system = (
@@ -589,9 +739,14 @@ def run_quick_scan(
                 f"如果当前截屏不是目标卖家后台（例如看到的是我们自己的「NAS 老板中控台」网页、聊天软件、桌面或其他无关标签页），严禁把它当成卖家后台读取里面的任务！请先点击浏览器顶部对应的【{platform} 卖家后台】标签页，或返回 action='focus_window' 并指定 window_keyword（如 SHEIN / 紫鸟 / Chrome）切到正确窗口。\n"
                 f"重要：无需提前配置店铺名——请从当前卖家后台截图的左上角/右上角/店铺信息处【自动识别真实店铺名称】填入 store_name。\n"
                 f"安全铁律：绝对只读！严禁点击或输入任何保存、发布、提交、上传、删除、下架、改价、改库存区域。\n"
+                f"弹窗与加载策略：遇到通知弹窗、广告或新手引导遮罩时，优先直接点击「×」「跳过」「知道了」「下一步」或按 hotkey='esc' 关闭；遇到列表转圈/加载中时，优先观察或先查已加载区，**严禁拿 hotkey='f5' 连续刷新**（刷新会打断慢接口并让弹窗重复弹出，白白浪费步数）。\n"
                 f"{browser_note}\n\n"
                 f"{principles}\n"
                 + (f"{rule_line}\n" if rule_line else "")
+                + (f"{login_url_line}\n" if login_url_line else "")
+                + f"\n【店铺连续记忆（L1身份 / L2昨日快照 / L3进行中运营议题推演本）】\n{memory_block}\n"
+                + f"\n【近期已接单/声称已完成任务（巡检顺手核验后台真实状态是否落地）】\n{exec_audit_block}\n"
+                + "连续巡检原则：先扫首页与 L2 快照做增量对比（只查新增异常，老数据没变化直接跳过），再追踪 L3 活跃议题的今日数据切片并顺手核验上方已接单/已完成任务是否真实生效，把主要步数留给 L3 交接班指定的深度模块！\n"
                 + f"\n【团队共享经验库（{platform} + 通用，请带着这些经验决定去查什么）】\n{exp_block}\n\n"
                 f"【NAS 资料库目录（所有成本表/三方仓表/规则文档，你可以随时用 action='query_doc' 自主筛选任意工作表/SKU/库龄条件）】\n{catalog_text}\n\n"
                 f"【领星海外仓异常靶点】\n{lx_brief}\n\n"
@@ -602,7 +757,7 @@ def run_quick_scan(
                 '  "page_name": "当前页面名称",\n'
                 '  "findings": "本页提取到的关键经营数据、异常指标或规则（尽量带具体数字与SKU）",\n'
                 '  "action": "click | search_input | scroll | hotkey | open_url | focus_window | query_doc | calc_margin | open_incognito | wait_human | done",\n'
-                '  "hotkey": "hotkey时使用，仅限安全导航键：esc | ctrl+tab | ctrl+shift+tab | alt+tab | ctrl+t | pgdn | pgup | f5",\n'
+                '  "hotkey": "hotkey时使用，仅限安全导航键：esc | alt+left(后退) | alt+right(前进) | ctrl+tab | ctrl+shift+tab | alt+tab | ctrl+t | pgdn | pgup | f5",\n'
                 '  "window_keyword": "focus_window时要切到前台的窗口关键词（必须从下方可见窗口列表里选真实存在的标题片段，如 SHEIN / Chrome / 紫鸟）",\n'
                 '  "x": 整数(0-1000归一化坐标),\n'
                 '  "y": 整数(0-1000归一化坐标),\n'
@@ -690,6 +845,8 @@ def run_quick_scan(
                     f"已访问页面轨迹（避免重复回头）：{visited_line}\n"
                     f"此前已采集笔记：\n" + ("\n".join(observations[-10:]) if observations else "（刚开始巡检）")
                 )
+                # Use the user's selected main model (e.g. gpt-6.1-terra) for BOTH accuracy and speed on vision clicks
+                # (live A/B proved gpt-6.1-terra avg 9.5s/step & accurate clicks vs haiku 14.1s/step & missed breadcrumbs).
                 r = client.post(
                     f"{base}/api/llm/chat",
                     headers=headers,
@@ -895,6 +1052,11 @@ def run_quick_scan(
                         observations.append(f"[安全拦截] 非导航快捷键已跳过：{hk_raw}")
 
                 elif action == "open_url":
+                    if is_ziniao or is_vps:
+                        steps_log.append(log_entry)
+                        observations.append(f"[环境隔离] 当前为 {'紫鸟' if is_ziniao else 'VPS'} 模式，已拦截本机浏览器打开，请在目标环境内操作。")
+                        emit(f"已拦截本机浏览器（当前为 {'紫鸟' if is_ziniao else 'VPS'} 模式）", step, total_steps)
+                        continue
                     url = (parsed.get("url") or "").strip()
                     if url:
                         steps_log.append(log_entry)
@@ -918,10 +1080,10 @@ def run_quick_scan(
                         emit(f"未找到窗口：{kw}", step, total_steps)
 
                 elif action == "open_incognito":
-                    if is_ziniao:
+                    if is_ziniao or is_vps:
                         steps_log.append(log_entry)
-                        observations.append("[环境提示] 紫鸟平台已跳过本机普通 Chrome 无痕窗口，请在紫鸟当前环境内新开标签页查看。")
-                        emit("紫鸟平台跳过本机 Chrome 无痕", step, total_steps)
+                        observations.append(f"[环境提示] {'紫鸟' if is_ziniao else 'VPS'} 模式已跳过本机普通 Chrome 无痕窗口，请在当前目标环境内查看。")
+                        emit(f"{'紫鸟' if is_ziniao else 'VPS'} 模式跳过本机 Chrome 无痕", step, total_steps)
                         continue
                     url = (parsed.get("url") or "").strip()
                     if url:
@@ -999,26 +1161,35 @@ def run_quick_scan(
 
             emit(f"正在调用大脑诊断「{final_store_label}」并生成任务...", total_steps, total_steps)
             brain_prompt = (
-                f"你现在是公司跨境电商总经理 + 资深操盘手大脑。请基于以下刚刚实时采集的【{platform} / {final_store_label}】巡检实况、"
-                f"NAS 资料库查询结果（全表动态检索）、平台经济规则、领星海外仓真实库存/库龄与团队共享经验库，做【有大局观的根因诊断】，并输出严格 JSON：\n\n"
+                f"你现在是公司跨境电商资深操盘手大脑。请基于以下实时采集的【{platform} / {final_store_label}】巡检实况、"
+                f"店铺连续记忆（L1/L2/L3 议题推演本）、NAS 资料库查询结果、平台经济规则与团队共享经验库，做【连贯、锋利、可直接落地的操盘决策】，并输出严格 JSON：\n\n"
+                f"【店铺历史记忆（请呼应历史切片，不要失忆重想）】\n{memory_block}\n\n"
                 f"【本次页面采集实况】\n" + ("\n".join(observations) or "（无新采集数据）") + "\n\n"
                 + (f"{rule_line}\n\n" if rule_line else "")
                 + f"【资料库目录（全工作表）】\n{catalog_text}\n\n"
-                + f"【动态检索命中的成本/库龄/规则数据】\n{json.dumps({'ai_queried': queried_docs_results[-10:], 'auto_sku_matches': auto_sku_hits, 'lingxing_3pl': lx_info, 'existing_open_tasks': ctx.get('open_tasks', [])[:10]}, ensure_ascii=False)[:14000]}\n\n"
+                + f"【动态检索命中的成本/库龄/规则数据】\n{json.dumps({'ai_queried': queried_docs_results[-10:], 'auto_sku_matches': auto_sku_hits, 'lingxing_3pl': lx_info, 'existing_open_tasks': ctx.get('open_tasks', [])[:10], 'recent_executed_tasks': recent_exec[:10]}, ensure_ascii=False)[:15000]}\n\n"
+                "【反废话与执行核验铁律（必须严格遵守）】\n"
+                "1. 严禁输出「请人工导出查看 / 请核实后再决定 / 补齐流量漏斗」这类甩锅式空话任务！\n"
+                "2. 对已有在库成本和库存的重点/高库龄 SKU，必须直接算出保本基线，并给出明确的具体可执行方案（具体定价/活动名/换图/广告调整 + 回滚基线）。\n"
+                "3. 呼应 L3 进行中的议题（调价/换图/改文案/调广告通用）：不写死固定观察天数，每天评估今日切片趋势——提前达标就推进放量，明显恶化就按基线回滚并切下一轮方案，样本不足则追加今日切片继续观察；只有当议题目标达成并稳定、商品已清仓/永久下架、或策略正式放弃结案时，才将 status 标为 closed 终止该思维链。\n"
+                "4. 三档执行落地核验（对照 recent_executed_tasks 与后台实况）：\n"
+                "   - 🟡 有理偏差（如原定$9→$8，实改$8.5且运营备注说明了合理原因）：采纳运营判断，直接把实际值与理由合并写进 L3 议题切片，后续按新约束推演，不重复催改原值；\n"
+                "   - 🟠 无说明偏差（原定$8，实改$8.5但运营未留理由）：如实记录并派一条轻核询确认是否刻意留余量，不武断指责；\n"
+                "   - 🔴 接单超期或声称已完成但后台仍为原值未动：直接高亮预警上报并要求立即落地。\n\n"
                 "严格输出 JSON 格式（不要输出多余解释）：\n"
                 "{\n"
                 '  "store_name": "如从实况识别出更准确的店铺名则填入，否则留空",\n'
-                '  "executive_summary": "3-5句总经理级核心战略诊断与大局破局思路",\n'
+                '  "executive_summary": "3-5句核心操盘诊断（点明较上次快照的增量变化 + 活跃议题今日进展 + 下一步破局动作）",\n'
                 '  "today_tasks": [\n'
                 "    {\n"
                 '      "priority": "P0|P1|P2",\n'
                 '      "title": "具体可执行的今日任务标题（不要与已有未完成任务重复）",\n'
-                '      "mechanism": "具体落地手段（含精准定价工具/折扣路径/成品标题文案，不可只给泛泛思路）",\n'
-                '      "rule_redline": "平台规则红线（如30天最低价/严禁虚标/运费补贴卡位等）",\n'
-                '      "exec_window": "具体执行时间窗口",\n'
+                '      "mechanism": "具体落地手段（含精准定价数字/折扣或活动名/广告调整项/成品标题文案，不可给空泛建议）",\n'
+                '      "rule_redline": "平台规则红线与回滚基线（改动前原值是什么、什么情况提前回滚）",\n'
+                '      "exec_window": "具体执行时间窗口与最长评估周期",\n'
                 '      "backend_path": "后台操作路径",\n'
-                '      "acceptance": "验收标准",\n'
-                '      "image_prompt": "如需更换高点击主图，写英文Nano Banana生图Prompt，否则留空字符串",\n'
+                '      "acceptance": "明确量化验收标准（达标怎么做 / 未达标怎么做）",\n'
+                '      "image_prompt": "如需更换高点击主图，写英文生图Prompt，否则留空字符串",\n'
                 '      "csv_deliverable": null 或 {"filename": "改价批量表.csv", "headers": ["SKU","现价","建议价"], "rows": [["SKU1","35","29.99"]]}\n'
                 "    }\n"
                 "  ],\n"
@@ -1028,7 +1199,24 @@ def run_quick_scan(
                 '      "detail": "到期执行细节",\n'
                 '      "remind_at": "YYYY-MM-DD HH:MM"\n'
                 "    }\n"
-                "  ]\n"
+                "  ],\n"
+                '  "updated_memory": {\n'
+                '    "identity": {"backend_id": "如 STORE-US-01", "store_name": "店铺名", "mapping_note": "已确认的映射口径"},\n'
+                '    "last_snapshot": {"date": "YYYY-MM-DD", "pending_orders": 0, "delisted": 0, "rejected": 0, "key_notes": "今日关键基线数字"},\n'
+                '    "next_focus": "给下一次巡检的1-2句交接班重点（明确下次优先深挖哪个未看透的模块或追踪哪个议题）",\n'
+                '    "active_cases": [\n'
+                "      {\n"
+                '        "subject": "SKU或广告组/议题名",\n'
+                '        "hypothesis": "当前根因假设",\n'
+                '        "baseline": "改动前基线（原价/原图/原竞价，用于回滚）",\n'
+                '        "slices": ["YYYY-MM-DD: 动作或今日观察切片（最多保留最近5条切片）"],\n'
+                '        "max_window_until": "YYYY-MM-DD",\n'
+                '        "status": "tracking | validated | rollback_next | closed",\n'
+                '        "if_pass": "提前或到期达标后的下一步",\n'
+                '        "if_fail": "恶化或到期未达标时的回滚与下一轮替代假设"\n'
+                "      }\n"
+                "    ]\n"
+                "  }\n"
                 "}"
             )
             br = client.post(
@@ -1087,6 +1275,25 @@ def run_quick_scan(
                     except Exception:
                         pass
 
+            # ── Persist updated continuous store memory (L1/L2/L3 cases) back to target ──
+            updated_mem = plan.get("updated_memory")
+            if target_id and isinstance(updated_mem, dict) and updated_mem:
+                try:
+                    # Keep only active (non-closed) cases capped at 8 so context stays tight & crisp
+                    if isinstance(updated_mem.get("active_cases"), list):
+                        updated_mem["active_cases"] = [
+                            c for c in updated_mem["active_cases"]
+                            if not (isinstance(c, dict) and str(c.get("status", "")).lower() == "closed")
+                        ][:8]
+                    client.post(
+                        f"{base}/api/targets/{target_id}/memory",
+                        headers=headers,
+                        json={"memory": updated_mem},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
+
             # ── Phase D: Atomic Commit to NAS ──
             commit_res = client.post(
                 f"{base}/api/inspection/commit",
@@ -1095,6 +1302,7 @@ def run_quick_scan(
                     "operator": operator,
                     "platform": platform,
                     "store_name": detected_store or "未识别店铺",
+                    "scan_id": int(scan_id or 0),
                     "tasks": today_tasks,
                     "reminders": future_reminders,
                 },

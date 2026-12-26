@@ -28,7 +28,10 @@
 | **知识进化** | 规则写死在代码里 | 不具备业务理解能力 | **硬/软双层经验库 + 动态成本表检索，越用越聪明** |
 
 ### 核心工程亮点
-- **🧠 Autonomous Vision Planning**：采用「静态红线前缀（吃满 **Prompt Caching**）+ `current_goal` 阶段目标规划 + **`0–1000` 归一化视觉坐标** + **本地帧差稳定检测**」架构，告别死等与跑偏，兼顾深度与低 Token 消耗。
+- **🧠 Continuous Chain-of-Thought Memory（三层连续店铺记忆 + 多轮议题推演）**：
+  - **L1 静态身份**（自动沉淀店铺 ID 与映射口径，告别重复确认）+ **L2 昨日快照**（增量对比秒抓新增下架/违规）+ **L3 运营议题推演本**（通用覆盖调价 / 换图 / 改文案 / 调广告：**根因假设 → 改动前基线 → 每日趋势切片 → 失败回滚/假设修正 → 成功结案或止损清仓**）；
+  - **三档执行落地核验**：自动对照后台实况与运营备注，精准区分「🟡 有理偏差（采纳进思维链）」「🟠 无说明偏差（轻核询）」「🔴 未落地预警」。
+- **⚡ Autonomous Vision Planning**：采用「静态红线前缀（吃满 **Prompt Caching**）+ `current_goal` 阶段目标规划 + **`0–1000` 归一化视觉坐标** + **本地帧差稳定检测** + 平台 `login_url` 直达 + 店铺级 **本地浏览器 / 无痕 / 紫鸟 / VPS** 独立启动」，告别死等与跑偏，兼顾深度与低 Token 消耗。
 - **🛡️ Physical-Level Anti-Interference**：
   - **`WDA_EXCLUDEFROMCAPTURE` 防截图**：悬浮球、HUD 与状态栏肉眼清晰可见，AI 视觉截屏 100% 隐身；
   - **Click-Through 状态栏**：巡检期间所有点击直接穿透到底层翻页/按钮，鼠标悬停自动平滑半透明；
@@ -39,6 +42,11 @@
 ---
 
 ## 📸 Interface Preview
+
+### Continuous Chain-of-Thought — 多轮思维链推理与执行闭环
+<p align="left">
+  <img src="docs/screenshots/cot_architecture.png" alt="EcomDive Continuous Chain-of-Thought Network" width="900" />
+</p>
 
 ### Floating Orb — 常驻桌面发光呼吸球（透明无边框 / 4× 超采样）
 <p align="left">

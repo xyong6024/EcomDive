@@ -82,6 +82,9 @@ _TERMINAL_OPEN = [
     ("POST", r"^/api/scans$"),
     ("POST", r"^/api/scans/\d+/finish$"),
     ("POST", r"^/api/scans/\d+/frame$"),
+    ("GET|POST", r"^/api/targets$"),
+    ("PATCH|DELETE", r"^/api/targets/\d+$"),
+    ("POST", r"^/api/targets/\d+/memory$"),
     ("POST", r"^/api/deliverables/csv$"),
     ("POST", r"^/api/docs/query$"),
     ("GET", r"^/api/experiences/mine$"),
@@ -270,6 +273,7 @@ class PlatformCreate(BaseModel):
     subsidy_threshold: float = 0.0
     subsidy_amount: float = 0.0
     rule_note: str = ""
+    login_url: str = ""
 
 
 class PlatformPatch(BaseModel):
@@ -280,6 +284,7 @@ class PlatformPatch(BaseModel):
     subsidy_threshold: Optional[float] = None
     subsidy_amount: Optional[float] = None
     rule_note: Optional[str] = None
+    login_url: Optional[str] = None
 
 
 @app.get("/api/platforms")
@@ -299,8 +304,8 @@ def create_platform(p: PlatformCreate):
     conn = get_conn()
     try:
         conn.execute(
-            "INSERT INTO platforms (code, label, fulfillment_type, enabled, commission_rate, subsidy_threshold, subsidy_amount, rule_note) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
-            (code, (p.label or code).strip(), p.fulfillment_type, p.commission_rate, p.subsidy_threshold, p.subsidy_amount, p.rule_note),
+            "INSERT INTO platforms (code, label, fulfillment_type, enabled, commission_rate, subsidy_threshold, subsidy_amount, rule_note, login_url) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            (code, (p.label or code).strip(), p.fulfillment_type, p.commission_rate, p.subsidy_threshold, p.subsidy_amount, p.rule_note, (p.login_url or "").strip()),
         )
         conn.commit()
     except Exception:
@@ -321,7 +326,7 @@ def patch_platform(pid: int, body: PlatformPatch):
         return new if new is not None else old
 
     conn.execute(
-        "UPDATE platforms SET label=?, fulfillment_type=?, enabled=?, commission_rate=?, subsidy_threshold=?, subsidy_amount=?, rule_note=? WHERE id=?",
+        "UPDATE platforms SET label=?, fulfillment_type=?, enabled=?, commission_rate=?, subsidy_threshold=?, subsidy_amount=?, rule_note=?, login_url=? WHERE id=?",
         (
             _pick(body.label, row["label"]),
             _pick(body.fulfillment_type, row["fulfillment_type"]),
@@ -330,6 +335,7 @@ def patch_platform(pid: int, body: PlatformPatch):
             _pick(body.subsidy_threshold, row["subsidy_threshold"]),
             _pick(body.subsidy_amount, row["subsidy_amount"]),
             _pick(body.rule_note, row["rule_note"]),
+            (_pick(body.login_url, row["login_url"]) or "").strip(),
             pid,
         ),
     )
@@ -659,7 +665,7 @@ class TaskStatusUpdate(BaseModel):
 
 
 @app.get("/api/tasks")
-def list_tasks(operator: Optional[str] = None, platform: Optional[str] = None, status: Optional[str] = None):
+def list_tasks(operator: Optional[str] = None, platform: Optional[str] = None, status: Optional[str] = None, scan_id: Optional[int] = None):
     conn = get_conn()
     q = "SELECT * FROM tasks WHERE 1=1"
     params = []
@@ -672,6 +678,9 @@ def list_tasks(operator: Optional[str] = None, platform: Optional[str] = None, s
     if status:
         q += " AND status=?"
         params.append(status)
+    if scan_id:
+        q += " AND scan_id=?"
+        params.append(int(scan_id))
     q += " ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END, id DESC"
     rows = conn.execute(q, params).fetchall()
     conn.close()
@@ -917,8 +926,20 @@ def proxy_chat(req: ChatRequest):
 
 # ==================== 4B. Autonomous Inspection Context, Margin Calc & Atomic Commit ====================
 @app.get("/api/inspection/context")
-def inspection_context(platform: str = "SHEIN", operator: str = ""):
-    return build_inspection_context(platform, operator)
+def inspection_context(platform: str = "SHEIN", operator: str = "", target_id: Optional[int] = None):
+    ctx = build_inspection_context(platform, operator)
+    mem = {}
+    if target_id:
+        conn = get_conn()
+        row = conn.execute("SELECT memory_json FROM patrol_targets WHERE id=?", (int(target_id),)).fetchone()
+        conn.close()
+        if row and row["memory_json"]:
+            try:
+                mem = json.loads(row["memory_json"]) or {}
+            except Exception:
+                mem = {}
+    ctx["store_memory"] = mem
+    return ctx
 
 
 class MarginCalcReq(BaseModel):
@@ -940,6 +961,7 @@ class InspectionCommitReq(BaseModel):
     operator: str
     platform: str
     store_name: str
+    scan_id: int = 0
     tasks: List[dict] = []
     reminders: List[dict] = []
 
@@ -973,8 +995,8 @@ def inspection_commit(req: InspectionCommitReq):
             continue
         cur.execute(
             """INSERT INTO tasks (operator, platform, store_name, priority, title, mechanism, rule_redline,
-               exec_window, backend_path, acceptance, attachments_json, source, status, due_date)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_inspect', 'pending', ?)""",
+               exec_window, backend_path, acceptance, attachments_json, source, status, due_date, scan_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ai_inspect', 'pending', ?, ?)""",
             (
                 req.operator,
                 req.platform,
@@ -988,6 +1010,7 @@ def inspection_commit(req: InspectionCommitReq):
                 t.get("acceptance", ""),
                 json.dumps(t.get("attachments") or [], ensure_ascii=False),
                 today,
+                int(req.scan_id or 0),
             ),
         )
         existing_task_titles.add(title)
@@ -1176,6 +1199,7 @@ class ScanStart(BaseModel):
     platform: str
     store_name: str = ""
     model_name: str = ""
+    launch_mode: str = ""
 
 
 class ScanFinish(BaseModel):
@@ -1193,8 +1217,8 @@ def scan_start(body: ScanStart):
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO scan_runs (operator, platform, store_name, status, model_name) VALUES (?, ?, ?, 'running', ?)",
-        (body.operator, body.platform, body.store_name, body.model_name),
+        "INSERT INTO scan_runs (operator, platform, store_name, status, model_name, launch_mode) VALUES (?, ?, ?, 'running', ?, ?)",
+        (body.operator, body.platform, body.store_name, body.model_name, body.launch_mode),
     )
     sid = cur.lastrowid
     conn.commit()
@@ -1689,6 +1713,146 @@ def boss_summary(date_range: str = "all"):
         "operator_cards": op_cards,
         "token_usage": [dict(u) for u in usage_rows],
     }
+
+
+# ── Patrol Targets (Stores & per-store launch environments; local plan opt-in) ──
+class PatrolTargetCreate(BaseModel):
+    device_id: str = ""
+    operator: str = ""
+    name: str
+    platform: str
+    launch_mode: str = "browser"  # browser | ziniao | vps
+    incognito: int = 0
+    custom_url: str = ""
+    ziniao_keyword: str = ""
+    vps_tool: str = "mstsc"
+    vps_target: str = ""
+    in_plan: int = 1
+
+
+class PatrolTargetPatch(BaseModel):
+    name: Optional[str] = None
+    platform: Optional[str] = None
+    launch_mode: Optional[str] = None
+    incognito: Optional[int] = None
+    custom_url: Optional[str] = None
+    ziniao_keyword: Optional[str] = None
+    vps_tool: Optional[str] = None
+    vps_target: Optional[str] = None
+    in_plan: Optional[int] = None
+
+
+@app.get("/api/targets")
+def list_targets(device_id: Optional[str] = None, operator: Optional[str] = None):
+    conn = get_conn()
+    sql = "SELECT * FROM patrol_targets WHERE 1=1"
+    params = []
+    if device_id:
+        sql += " AND device_id=?"
+        params.append(device_id)
+    elif operator:
+        sql += " AND operator=?"
+        params.append(operator)
+    sql += " ORDER BY sort_order ASC, id ASC"
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return {"targets": [dict(r) for r in rows]}
+
+
+@app.post("/api/targets")
+def create_target(body: PatrolTargetCreate):
+    name = (body.name or "").strip()
+    plat = (body.platform or "").strip()
+    if not name or not plat:
+        raise HTTPException(400, "店铺名称和所属平台不能为空")
+    mode = body.launch_mode if body.launch_mode in ("browser", "ziniao", "vps") else "browser"
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO patrol_targets
+           (device_id, operator, name, platform, launch_mode, incognito, custom_url, ziniao_keyword, vps_tool, vps_target, in_plan)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            body.device_id.strip(), body.operator.strip(), name, plat, mode,
+            1 if body.incognito else 0, (body.custom_url or "").strip(),
+            (body.ziniao_keyword or "").strip(), (body.vps_tool or "mstsc").strip(),
+            (body.vps_target or "").strip(), 1 if body.in_plan else 0,
+        ),
+    )
+    tid = cur.lastrowid
+    row = conn.execute("SELECT * FROM patrol_targets WHERE id=?", (tid,)).fetchone()
+    conn.commit()
+    conn.close()
+    return {"ok": True, "target": dict(row)}
+
+
+@app.patch("/api/targets/{tid}")
+def patch_target(tid: int, body: PatrolTargetPatch):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM patrol_targets WHERE id=?", (tid,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Target not found")
+
+    def _p(new, old):
+        return new if new is not None else old
+
+    mode = _p(body.launch_mode, row["launch_mode"])
+    if mode not in ("browser", "ziniao", "vps"):
+        mode = "browser"
+    conn.execute(
+        """UPDATE patrol_targets
+           SET name=?, platform=?, launch_mode=?, incognito=?, custom_url=?,
+               ziniao_keyword=?, vps_tool=?, vps_target=?, in_plan=?, updated_at=CURRENT_TIMESTAMP
+           WHERE id=?""",
+        (
+            (_p(body.name, row["name"]) or "").strip(),
+            (_p(body.platform, row["platform"]) or "").strip(),
+            mode,
+            1 if _p(body.incognito, row["incognito"]) else 0,
+            (_p(body.custom_url, row["custom_url"]) or "").strip(),
+            (_p(body.ziniao_keyword, row["ziniao_keyword"]) or "").strip(),
+            (_p(body.vps_tool, row["vps_tool"]) or "mstsc").strip(),
+            (_p(body.vps_target, row["vps_target"]) or "").strip(),
+            1 if _p(body.in_plan, row["in_plan"]) else 0,
+            tid,
+        ),
+    )
+    updated = conn.execute("SELECT * FROM patrol_targets WHERE id=?", (tid,)).fetchone()
+    conn.commit()
+    conn.close()
+    return {"ok": True, "target": dict(updated)}
+
+
+class TargetMemoryUpdate(BaseModel):
+    memory: dict
+
+
+@app.post("/api/targets/{tid}/memory")
+def update_target_memory(tid: int, body: TargetMemoryUpdate):
+    """Persist continuous L1/L2/L3 store operational memory (identity, snapshot, active reasoning cases)."""
+    conn = get_conn()
+    row = conn.execute("SELECT id FROM patrol_targets WHERE id=?", (tid,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Target not found")
+    mem_str = json.dumps(body.memory or {}, ensure_ascii=False)[:12000]
+    conn.execute(
+        "UPDATE patrol_targets SET memory_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (mem_str, tid),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True}
+
+
+@app.delete("/api/targets/{tid}")
+def delete_target(tid: int):
+    conn = get_conn()
+    conn.execute("DELETE FROM patrol_targets WHERE id=?", (tid,))
+    conn.commit()
+    conn.close()
+    return {"ok": True}
 
 
 if __name__ == "__main__":
