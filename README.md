@@ -31,13 +31,21 @@
 - **🧠 Continuous Chain-of-Thought Memory（三层连续店铺记忆 + 多轮议题推演）**：
   - **L1 静态身份**（自动沉淀店铺 ID 与映射口径，告别重复确认）+ **L2 昨日快照**（增量对比秒抓新增下架/违规）+ **L3 运营议题推演本**（通用覆盖调价 / 换图 / 改文案 / 调广告：**根因假设 → 改动前基线 → 每日趋势切片 → 失败回滚/假设修正 → 成功结案或止损清仓**）；
   - **三档执行落地核验**：自动对照后台实况与运营备注，精准区分「🟡 有理偏差（采纳进思维链）」「🟠 无说明偏差（轻核询）」「🔴 未落地预警」。
-- **⚡ Autonomous Vision Planning**：采用「静态红线前缀（吃满 **Prompt Caching**）+ `current_goal` 阶段目标规划 + **`0–1000` 归一化视觉坐标** + **本地帧差稳定检测** + 平台 `login_url` 直达 + 店铺级 **本地浏览器 / 无痕 / 紫鸟 / VPS** 独立启动」，告别死等与跑偏，兼顾深度与低 Token 消耗。
-- **🛡️ Physical-Level Anti-Interference**：
+- **🚀 Unbounded Deep-Audit Engine（无损账本 + 导出解析 + 熔断护航）**：
+  - **无损结构化账本（`audit_ledger`）+ 纯导航降噪**：每看一屏批量沉淀紧凑 SKU 指标卡片，纯展开菜单/关弹窗不污染上下文；跑上百步上下文依然轻快，**不丢数、绝不重看**；
+  - **混合导出解析（`read_latest_download`）**：后台能导出的报表一键落盘后 0 视觉步数本地自动解析，导不出的流量指标一屏批量抄入账本；
+  - **熔断器替代硬砍步数**：支持最高 **500 步**防死循环上限 + 连续 6 步无进展自动熔断，让 AI 自己跑完全流程后主动 `done`；
+  - **结论先行说人话**：彻底拒绝官话套话、公式堆砌与甩锅式建议，直接输出分条可执行的操盘方案。
+- **⚡ Autonomous Vision Planning & Batch Patrol**：
+  - 静态红线前缀（吃满 **Prompt Caching**）+ `current_goal` 阶段规划 + **`0–1000` 归一化视觉坐标** + **本地帧差稳定检测** + 平台 `login_url` 直达；
+  - **店铺级独立环境 & 一键批量巡检**：每家店独立配置 **本地浏览器 / 无痕 / 紫鸟 / VPS** 启动方式，支持胶囊下拉与计划弹窗双入口一键排队批量巡完计划内所有店铺。
+- **🛡️ Physical-Level Anti-Interference & Dual Kill Switch**：
   - **`WDA_EXCLUDEFROMCAPTURE` 防截图**：悬浮球、HUD 与状态栏肉眼清晰可见，AI 视觉截屏 100% 隐身；
   - **Click-Through 状态栏**：巡检期间所有点击直接穿透到底层翻页/按钮，鼠标悬停自动平滑半透明；
-  - **Global Kill Switch**：默认 `Ctrl+Alt+S` 系统级全局急停（支持自定义），无需抢鼠标一秒中止。
-- **🔒 Private-First Model Gateway**：所有 API Key、成本底表与巡检记录 100% 驻留私有节点（客户端零密钥落地），无缝兼容 **Google Gemini** 与任意 **OpenAI 兼容接口**（GPT / Claude / DeepSeek / Qwen 等），裸域名自动补 `/v1`，内置重试与 Token 成本追踪。
-- **🎨 End-to-End AI Deliverables**：巡检完成后自动拆解当日工单与未来节点提醒，支持联动生图模型（如 `gpt-image-2.6-sunburst` / Nano Banana）产出高点击主图与批量 CSV。
+  - **双保险全局急停**：自定义全局热键（默认 `Ctrl+Alt+S`）+ **写死万能物理 `Esc` 急停**（Win32 `WH_KEYBOARD_LL` 过滤 `LLKHF_INJECTED`，永不冲突且绝不误伤 AI 自己按 `Esc` 关弹窗）。
+- **📊 Full-Trace Replay & Private Model Gateway**：
+  - 巡检报告完整记录每步 **时间戳 + 阶段目标 + 模型发现 + 决策理由 + 可折叠原始返回 + 截图回放**，并支持一键按 `scan_id` 溯源该次巡检产出的全部任务；
+  - 私有化中控台全界面智能保存状态管理（未改动暗灰禁用、改动高亮防误丢），无缝兼容 **Google Gemini** 与任意 **OpenAI 兼容接口**（GPT / Claude / DeepSeek / Qwen 等），裸域名自动补 `/v1`，支持联动生图模型产出高点击主图与批量 CSV。
 
 ---
 
