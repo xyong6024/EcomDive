@@ -1847,7 +1847,7 @@ def update_target_memory(tid: int, body: TargetMemoryUpdate):
     if not row:
         conn.close()
         raise HTTPException(404, "Target not found")
-    mem_str = json.dumps(body.memory or {}, ensure_ascii=False)[:12000]
+    mem_str = json.dumps(body.memory or {}, ensure_ascii=False)[:40000]
     conn.execute(
         "UPDATE patrol_targets SET memory_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (mem_str, tid),

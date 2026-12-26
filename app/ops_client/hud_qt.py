@@ -86,6 +86,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from cot_panel_qt import NeuralCotWindow
 from inspector_engine import run_quick_scan
 from orb_thread import TransparentOrbThread, render_orb_rgba
 
@@ -110,7 +111,7 @@ DEFAULT_PLATFORMS = ["SHEIN", "Temu", "Amazon", "Walmart", "Cdiscount", "eBay", 
 
 # Logical geometry (Qt6 handles Windows DPI scaling automatically — razor-sharp at 100/125/150/200%!)
 PAD = 22
-BAR_W = 860
+BAR_W = 900
 BAR_H = 58
 STRIP_H = 30
 GAP_H = 14
@@ -466,6 +467,25 @@ def _make_svg_icon(svg_body: str, color: str = "#9ec4d8", size: int = 16) -> QIc
             QPointF(3, 16), QPointF(8, 16), QPointF(12, 6),
             QPointF(18, 26), QPointF(22, 16), QPointF(29, 16),
         ]))
+    elif svg_body == "cot":
+        pen_c = QPen(QColor(color), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen_c)
+        # Organic curved neural connections from center hub to 3 outer neurons
+        w1 = QPainterPath()
+        w1.moveTo(16, 16); w1.cubicTo(12, 10, 9, 10, 7, 7)
+        p.drawPath(w1)
+        w2 = QPainterPath()
+        w2.moveTo(16, 16); w2.cubicTo(21, 12, 23, 10, 26, 9)
+        p.drawPath(w2)
+        w3 = QPainterPath()
+        w3.moveTo(16, 16); w3.cubicTo(14, 22, 19, 24, 21, 26)
+        p.drawPath(w3)
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(16, 16), 4.0, 4.0)
+        p.drawEllipse(QPointF(7, 7), 2.6, 2.6)
+        p.drawEllipse(QPointF(26, 9), 3.0, 3.0)
+        p.drawEllipse(QPointF(21, 26), 2.6, 2.6)
     p.end()
     pm.setDevicePixelRatio(2.0)
     return QIcon(pm)
@@ -937,6 +957,7 @@ class StoreCopilotHud(QWidget):
         self._breath_timer.start(33)
 
         # Keep untouched locked Orb from orb_thread.py!
+        self.cot_win = None
         self.orb = TransparentOrbThread(
             init_x=140,
             init_y=560,
@@ -1027,6 +1048,17 @@ class StoreCopilotHud(QWidget):
         self._style_sq_btn(self.btn_chat, False)
         self.btn_chat.clicked.connect(lambda: self.toggle_drawer("chat"))
         bh.addWidget(self.btn_chat)
+
+        self.btn_cot = QPushButton()
+        self.btn_cot.setFixedSize(32, 32)
+        self.btn_cot.setCheckable(True)
+        self.btn_cot.setIcon(_make_svg_icon("cot", "#9ec4d8", 16))
+        self.btn_cot.setIconSize(QSize(16, 16))
+        self.btn_cot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cot.setToolTip("打开/关闭 独立思维链神经网络面板")
+        self._style_sq_btn(self.btn_cot, False)
+        self.btn_cot.clicked.connect(self.toggle_cot_panel)
+        bh.addWidget(self.btn_cot)
 
         self.plat_cb = QComboBox()
         self.plat_cb.setFixedWidth(166)
@@ -2344,11 +2376,56 @@ class StoreCopilotHud(QWidget):
 
         threading.Thread(target=_w, daemon=True).start()
 
+    def toggle_cot_panel(self):
+        if self.cot_win is None:
+            active_t = self._active_target()
+            self.cot_win = NeuralCotWindow(
+                nas_url=self.cfg.get("nas_url", ""),
+                headers_fn=self._headers,
+                device_id=self.cfg.get("device_id", ""),
+                targets=self.cached_targets or [],
+                active_target_id=(active_t.get("id") if active_t else self.cfg.get("last_target_id")),
+                on_targets_updated=self._on_cot_targets_updated,
+            )
+            orig_hide = self.cot_win.hideEvent
+
+            def _sync_btn_hide(ev):
+                self._sync_cot_btn(False)
+                orig_hide(ev)
+
+            self.cot_win.hideEvent = _sync_btn_hide
+
+        if self.cot_win.isVisible():
+            self.cot_win.hide()
+            self._sync_cot_btn(False)
+        else:
+            active_t = self._active_target()
+            self.cot_win.show_panel(
+                targets=self.cached_targets or [],
+                active_target_id=(active_t.get("id") if active_t else self.cfg.get("last_target_id")),
+                nas_url=self.cfg.get("nas_url", ""),
+            )
+            self._sync_cot_btn(True)
+
+    def _sync_cot_btn(self, active: bool):
+        if hasattr(self, "btn_cot"):
+            self.btn_cot.setChecked(active)
+            self._style_sq_btn(self.btn_cot, active)
+            self.btn_cot.setIcon(_make_svg_icon("cot", "#7ee8fa" if active else "#9ec4d8", 16))
+
+    def _on_cot_targets_updated(self, targets: list):
+        self.cached_targets = targets or []
+        self.cfg["cached_targets"] = self.cached_targets
+        save_config(self.cfg)
+        self._fill_platforms()
+
     def _on_targets_ready(self, targets: list):
         self.cached_targets = targets or []
         self.cfg["cached_targets"] = self.cached_targets
         save_config(self.cfg)
         self._fill_platforms()
+        if self.cot_win is not None and self.cot_win.isVisible():
+            self.cot_win.set_targets_silent(self.cached_targets, nas_url=self.cfg.get("nas_url", ""))
 
     def open_targets_modal(self):
         dlg = DarkDialog(
@@ -3327,6 +3404,8 @@ class StoreCopilotHud(QWidget):
         self.state = "orb"
         self.drawer_widget.hide()
         self.bar_widget.hide()
+        if self.cot_win is not None and self.cot_win.isVisible():
+            self.cot_win.hide()
         self.hide()
         if self.orb:
             self.orb.hide()
@@ -3507,6 +3586,7 @@ class StoreCopilotHud(QWidget):
             self.drawer_mode = "chat"
             self._render_drawer()
         self._fetch_board_async()
+        self._fetch_targets_async()
 
     # ── Assets & Desktop Alerts ──
     def _download_asset(self, url_or_path: str):
@@ -3726,6 +3806,11 @@ class StoreCopilotHud(QWidget):
 
     def close_app(self):
         self._scan_stop.set()
+        if self.cot_win is not None:
+            try:
+                self.cot_win.close()
+            except Exception:
+                pass
         if getattr(self, "_hotkey_mgr", None):
             self._hotkey_mgr.stop()
         if getattr(self, "tray", None):

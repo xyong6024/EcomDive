@@ -1393,16 +1393,31 @@ def run_quick_scan(
                     except Exception:
                         pass
 
-            # ── Persist updated continuous store memory (L1/L2/L3 cases) back to target ──
+            # ── Persist updated continuous store memory (L1/L2/L3 active + archived cases for Neural CoT view) ──
             updated_mem = plan.get("updated_memory")
             if target_id and isinstance(updated_mem, dict) and updated_mem:
                 try:
-                    # Keep only active (non-closed) cases capped at 8 so context stays tight & crisp
+                    prev_archived = list(store_memory.get("archived_cases") or []) if isinstance(store_memory, dict) else []
+                    new_active = []
+                    now_str = datetime.now().strftime("%Y-%m-%d")
                     if isinstance(updated_mem.get("active_cases"), list):
-                        updated_mem["active_cases"] = [
-                            c for c in updated_mem["active_cases"]
-                            if not (isinstance(c, dict) and str(c.get("status", "")).lower() == "closed")
-                        ][:8]
+                        seen_arch = {str(a.get("subject", "")).strip() for a in prev_archived if isinstance(a, dict)}
+                        for c in updated_mem["active_cases"]:
+                            if not isinstance(c, dict):
+                                continue
+                            st_low = str(c.get("status", "tracking")).lower()
+                            if st_low in ("closed", "validated", "stopped", "stop_loss"):
+                                c_copy = dict(c)
+                                c_copy.setdefault("closed_at", now_str)
+                                subj = str(c_copy.get("subject", "")).strip()
+                                if subj and subj not in seen_arch:
+                                    prev_archived.insert(0, c_copy)
+                                    seen_arch.add(subj)
+                            else:
+                                new_active.append(c)
+                        updated_mem["active_cases"] = new_active[:10]
+                    # Keep archived history (up to 30) solely for Control Plane Neural CoT visualization (never injected into LLM prompt)
+                    updated_mem["archived_cases"] = prev_archived[:30]
                     client.post(
                         f"{base}/api/targets/{target_id}/memory",
                         headers=headers,

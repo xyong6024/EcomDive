@@ -28,6 +28,10 @@
 | **知识进化** | 规则写死在代码里 | 不具备业务理解能力 | **硬/软双层经验库 + 动态成本表检索，越用越聪明** |
 
 ### 核心工程亮点
+- **🌌 360° Organic Neural CoT Graph（星际思维链神经网络 — 桌面独立悬浮窗 + 中控台双端同步）**：
+  - **空心星环核心 × 广域外发光能量神经元**：告别死板的流程图方框与实心圆球——以中心空心深空「店铺星核」为原点，向 360° 自然辐射 **cubic-Bézier 光纤曲线**，每条活跃思维链自带 **双层发光（静态柔光晕染 + ~30fps 从根部向末梢循环流动的彗星光珠）**；
+  - **动态紧迫度 Sizing & 跨议题突触**：节点随切片时间推进由小渐大，临期复盘（≤2 天 / 逾期）与回滚分支自动放大并亮起琥珀/玫红呼吸光环；共享 SKU/编号的议题自动生长虚线突触；回滚路径自然分叉出「已回滚废弃」虚线枝条；
+  - **原生 PyQt6 无边框毛玻璃独立面板（`cot_panel_qt.py`）**：一键从胶囊栏神经图标展开，支持 `WDA_EXCLUDEFROMCAPTURE` 截屏隐身、拖拽平移、滚轮缩放、状态筛选与悬浮详情卡（假设 / 基线 / 达标 / 失败 / 迷你趋势曲线），直连 `POST /api/targets/{id}/memory` 实时执行 **成功结案 / 止损结案 / 恢复追踪**。
 - **🧠 Continuous Chain-of-Thought Memory（三层连续店铺记忆 + 多轮议题推演）**：
   - **L1 静态身份**（自动沉淀店铺 ID 与映射口径，告别重复确认）+ **L2 昨日快照**（增量对比秒抓新增下架/违规）+ **L3 运营议题推演本**（通用覆盖调价 / 换图 / 改文案 / 调广告：**根因假设 → 改动前基线 → 每日趋势切片 → 失败回滚/假设修正 → 成功结案或止损清仓**）；
   - **三档执行落地核验**：自动对照后台实况与运营备注，精准区分「🟡 有理偏差（采纳进思维链）」「🟠 无说明偏差（轻核询）」「🔴 未落地预警」。
@@ -50,6 +54,11 @@
 ---
 
 ## 📸 Interface Preview
+
+### 360° Organic Neural CoT Network — 星际思维链神经网络（桌面独立面板 & 中控台双端同步）
+<p align="left">
+  <img src="docs/screenshots/neural_cot_showcase.png" alt="EcomDive 360° Organic Neural CoT Network" width="900" />
+</p>
 
 ### Continuous Chain-of-Thought — 多轮思维链推理与执行闭环
 <p align="left">
@@ -89,6 +98,7 @@ EcomDive/
 │   │   └── docker-compose.yml
 │   └── ops_client/            # Windows Desktop AI HUD (PyQt6)
 │       ├── hud_qt.py          # Translucent HUD, hotkey, click-through pill & tray
+│       ├── cot_panel_qt.py    # Standalone 360° organic Neural CoT floating panel
 │       ├── orb_thread.py      # 4x supersampled ULW_ALPHA breathing orb
 │       ├── inspector_engine.py # Autonomous read-only visual inspection loop
 │       ├── config.template.json

@@ -138,6 +138,50 @@
     background: rgba(250,204,21,.12); color: #fde047; border: 1px solid rgba(250,204,21,.35);
     padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
   }
+  /* ── Organic 360° Neural CoT Constellation View ── */
+  .cot-shell {
+    position: relative; height: calc(100vh - 172px); min-height: 580px; border-radius: 16px;
+    overflow: hidden; border: 1px solid rgba(56,210,238,0.28);
+    background:
+      radial-gradient(circle at 46% 50%, rgba(14,116,144,0.18) 0%, rgba(8,20,34,0.65) 42%, rgba(5,9,16,0.96) 100%),
+      radial-gradient(rgba(125,211,232,0.11) 1px, transparent 1px);
+    background-size: 100% 100%, 28px 28px;
+    box-shadow: inset 0 0 80px rgba(0,0,0,0.65), 0 18px 48px rgba(0,0,0,0.45);
+  }
+  .cot-toolbar {
+    position: absolute; top: 14px; left: 16px; right: 16px; z-index: 6;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .cot-toolbar > * { pointer-events: auto; }
+  .cot-glass {
+    background: rgba(10,19,30,0.74); backdrop-filter: blur(14px);
+    border: 1px solid rgba(56,210,238,0.32); border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.42), inset 0 1px 0 rgba(255,255,255,0.06);
+  }
+  .cot-legend {
+    position: absolute; left: 16px; bottom: 16px; z-index: 6;
+    display: flex; align-items: center; gap: 12px; padding: 8px 14px; font-size: 11.5px; color: #cbd5e1;
+  }
+  .cot-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 4px; }
+  .cot-inspector {
+    position: absolute; right: 16px; bottom: 16px; z-index: 7; width: 320px; max-height: calc(100% - 76px);
+    overflow-y: auto; padding: 15px 16px; display: none;
+  }
+  .cot-inspector.open { display: block; animation: cotPop .18s ease-out; }
+  @keyframes cotPop { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+  @keyframes cotFlow { from { stroke-dashoffset: 260; } to { stroke-dashoffset: 0; } }
+  @keyframes cotBreath {
+    0%, 100% { opacity: 0.45; transform: scale(1); }
+    50% { opacity: 0.95; transform: scale(1.22); }
+  }
+  .cot-flow-path {
+    stroke-dasharray: 28 232; stroke-linecap: round;
+    animation: cotFlow var(--flow-dur, 4.2s) linear infinite;
+  }
+  .cot-pulse-ring { transform-box: fill-box; transform-origin: center; animation: cotBreath 2.8s ease-in-out infinite; }
+  .cot-node { cursor: pointer; transition: opacity .2s ease; }
+  .cot-node:hover circle.core-bead { stroke-width: 2.6px; }
 </style>
 </head>
 <body>
@@ -153,6 +197,7 @@
 
 <nav>
   <button id="nav-board" class="active" onclick="switchTab('board', this)">📊 全局任务看板</button>
+  <button id="nav-cot" onclick="switchTab('cot', this)">🧠 思维链网络</button>
   <button id="nav-scans" onclick="switchTab('scans', this)">🔍 巡检日报</button>
   <button id="nav-reminders" onclick="switchTab('reminders', this)">⏰ 定时提醒池<span id="navRemBadge" class="nav-dot" style="display:none;"></span></button>
   <button id="nav-exp" onclick="switchTab('exp', this)">🧠 共享经验库<span id="navExpBadge" class="nav-dot" style="display:none;"></span></button>
@@ -214,6 +259,66 @@
         </thead>
         <tbody id="taskBody"></tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- 1A. 思维链神经网络看板（360° 自由发散 / 双层流光 / 动态神经元权重） -->
+  <div id="sec-cot" class="section">
+    <div class="cot-shell" id="cotShell">
+      <div class="cot-toolbar">
+        <div class="cot-glass pill-bar" style="padding:6px 10px;">
+          <button class="pill-btn active" data-cotf="all" onclick="setCotFilter('all', this)">全部</button>
+          <button class="pill-btn" data-cotf="tracking" onclick="setCotFilter('tracking', this)">进行中</button>
+          <button class="pill-btn" data-cotf="rollback_next" onclick="setCotFilter('rollback_next', this)">回滚续跑</button>
+          <button class="pill-btn" data-cotf="validated" onclick="setCotFilter('validated', this)">成功结案</button>
+          <button class="pill-btn" data-cotf="stopped" onclick="setCotFilter('stopped', this)">止损结案</button>
+        </div>
+        <div class="cot-glass" style="padding:5px 10px;display:flex;align-items:center;gap:8px;">
+          <span class="muted" style="font-size:11.5px;">店铺星核：</span>
+          <select id="cotStoreSel" onchange="renderCotGraph()" style="width:auto;min-width:170px;background:rgba(15,24,34,0.9);border-color:rgba(56,210,238,0.4);padding:4px 8px;font-size:12px;"></select>
+          <span id="cotMetaCount" class="badge b-blue" style="font-size:11px;">0 链</span>
+        </div>
+      </div>
+
+      <svg id="cotSvg" viewBox="0 0 1400 760" style="width:100%;height:100%;display:block;cursor:grab;user-select:none;">
+        <defs>
+          <filter id="glowCore" x="-80%" y="-80%" width="260%" height="260%">
+            <feGaussianBlur stdDeviation="12" result="b1" />
+            <feMerge><feMergeNode in="b1" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+          <filter id="glowNode" x="-80%" y="-80%" width="260%" height="260%">
+            <feGaussianBlur stdDeviation="5" result="b" />
+            <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+          <filter id="glowLine" x="-40%" y="-40%" width="180%" height="180%">
+            <feGaussianBlur stdDeviation="3.2" result="b" />
+            <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+          <radialGradient id="coreGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="rgba(8,16,28,0.94)" />
+            <stop offset="76%" stop-color="rgba(10,24,42,0.90)" />
+            <stop offset="94%" stop-color="rgba(28,128,178,0.52)" />
+            <stop offset="100%" stop-color="rgba(103,232,249,0.78)" />
+          </radialGradient>
+        </defs>
+        <g id="cotViewport"></g>
+      </svg>
+
+      <div class="cot-glass cot-legend">
+        <span><i class="cot-dot" style="background:#38d2ee;box-shadow:0 0 8px #38d2ee;"></i>追踪中</span>
+        <span><i class="cot-dot" style="background:#f59e0b;box-shadow:0 0 8px #f59e0b;"></i>临期 / 最新切片</span>
+        <span><i class="cot-dot" style="background:#a78bfa;box-shadow:0 0 8px #f43f5e;"></i>回滚续跑</span>
+        <span><i class="cot-dot" style="background:#34d399;box-shadow:0 0 8px #34d399;"></i>成功结案</span>
+        <span><i class="cot-dot" style="background:#64748b;"></i>止损结案</span>
+        <span style="margin-left:8px;border-left:1px solid rgba(148,163,184,0.28);padding-left:10px;display:inline-flex;gap:5px;align-items:center;">
+          <button class="btn-sm btn-ghost" style="padding:2px 7px;" onclick="zoomCot(0.85)">−</button>
+          <span id="cotZoomLbl" style="min-width:38px;text-align:center;font-size:11px;">100%</span>
+          <button class="btn-sm btn-ghost" style="padding:2px 7px;" onclick="zoomCot(1.18)">＋</button>
+          <button class="btn-sm btn-ghost" style="padding:2px 7px;" onclick="resetCotView()">重置</button>
+        </span>
+      </div>
+
+      <div class="cot-glass cot-inspector" id="cotInspector"></div>
     </div>
   </div>
 
@@ -785,7 +890,9 @@ function switchTab(name, btn) {
   document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
   document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
   document.getElementById('sec-' + name).classList.add('active');
-  btn.classList.add('active');
+  const activeBtn = btn || document.getElementById('nav-' + name);
+  if (activeBtn) activeBtn.classList.add('active');
+  if (name === 'cot') renderCotGraph();
 }
 function statusBadge(st) {
   const m = {
@@ -1316,7 +1423,7 @@ function exportTasksCsv() {
 
 async function loadAll() {
   if (!authOK) return;
-  const [sum, tasks, rems, exps, mods, docsRes, lx, platsRes, termsRes, scansRes, setRes, auditRes] = await Promise.all([
+  const [sum, tasks, rems, exps, mods, docsRes, lx, platsRes, termsRes, scansRes, setRes, auditRes, targetsRes] = await Promise.all([
     fetch(`/api/boss/summary?date_range=${currentDateRange}`).then(r => r.json()),
     fetch('/api/tasks').then(r => r.json()),
     fetch('/api/reminders').then(r => r.json()),
@@ -1329,7 +1436,11 @@ async function loadAll() {
     fetch('/api/scans?limit=60').then(r => r.json()),
     fetch('/api/settings').then(r => r.json()),
     fetch('/api/audit?limit=40').then(r => r.json()),
+    fetch('/api/targets').then(r => r.json()).catch(() => ({targets: []})),
   ]);
+  cachedTargets = targetsRes.targets || [];
+  fillCotStoreSelector();
+  if (document.getElementById('sec-cot')?.classList.contains('active')) renderCotGraph();
   lastSummary = sum;
   SERVER_PLATFORMS = platsRes.platforms || [];
   renderPlatformControls();
@@ -2144,6 +2255,371 @@ checkAuth().then(() => { if (authOK) loadAll(); });
 setInterval(() => {
   if (authOK && !document.hidden && !document.querySelector('.modal-mask.open')) loadAll();
 }, 15000);
+// ── Organic 360° Neural CoT Graph Engine (Pure SVG + Dual Glow: Static Bloom + Flowing Signal) ──
+let cachedTargets = [];
+let cotFilter = 'all';
+let cotZoom = 1, cotPanX = 0, cotPanY = 0;
+let cotSelectedKey = '';
+let _cotPanning = false, _cotDragStart = {x: 0, y: 0, px: 0, py: 0};
+
+function fillCotStoreSelector() {
+  const sel = document.getElementById('cotStoreSel');
+  if (!sel) return;
+  const cur = sel.value;
+  if (!cachedTargets.length) {
+    sel.innerHTML = '<option value="">暂无已配置店铺</option>';
+    return;
+  }
+  sel.innerHTML = cachedTargets.map(t => `<option value="${t.id}">${escHtml(t.name)} · ${escHtml(t.platform)}</option>`).join('');
+  if (cur && cachedTargets.some(t => String(t.id) === String(cur))) sel.value = cur;
+}
+function setCotFilter(f, btn) {
+  cotFilter = f;
+  document.querySelectorAll('[data-cotf]').forEach(b => b.classList.toggle('active', b === btn));
+  renderCotGraph();
+}
+function zoomCot(mult) {
+  cotZoom = Math.max(0.55, Math.min(2.2, cotZoom * mult));
+  applyCotTransform();
+}
+function resetCotView() {
+  cotZoom = 1; cotPanX = 0; cotPanY = 0;
+  applyCotTransform();
+}
+function applyCotTransform() {
+  const vp = document.getElementById('cotViewport');
+  if (vp) vp.setAttribute('transform', `translate(${700 + cotPanX} ${380 + cotPanY}) scale(${cotZoom}) translate(-700 -380)`);
+  const lbl = document.getElementById('cotZoomLbl');
+  if (lbl) lbl.textContent = Math.round(cotZoom * 100) + '%';
+}
+(function initCotPanZoom() {
+  const svg = document.getElementById('cotSvg');
+  if (!svg) return;
+  svg.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomCot(e.deltaY < 0 ? 1.1 : 0.91);
+  }, {passive: false});
+  svg.addEventListener('mousedown', e => {
+    if (e.target.closest('.cot-node')) return;
+    _cotPanning = true;
+    _cotDragStart = {x: e.clientX, y: e.clientY, px: cotPanX, py: cotPanY};
+    svg.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mousemove', e => {
+    if (!_cotPanning) return;
+    cotPanX = _cotDragStart.px + (e.clientX - _cotDragStart.x);
+    cotPanY = _cotDragStart.py + (e.clientY - _cotDragStart.y);
+    applyCotTransform();
+  });
+  window.addEventListener('mouseup', () => {
+    if (_cotPanning) { _cotPanning = false; svg.style.cursor = 'grab'; }
+  });
+})();
+
+function _cotStatusMeta(stRaw) {
+  const s = String(stRaw || 'tracking').toLowerCase();
+  if (s === 'validated' || s === 'closed') return {key: 'validated', label: '成功结案', c1: '#10b981', c2: '#34d399', flowDur: '6.5s', active: false};
+  if (s === 'stopped' || s === 'stop_loss') return {key: 'stopped', label: '止损结案', c1: '#475569', c2: '#64748b', flowDur: '14s', active: false};
+  if (s === 'rollback_next' || s === 'rollback') return {key: 'rollback_next', label: '回滚续跑', c1: '#f43f5e', c2: '#a78bfa', flowDur: '2.9s', active: true};
+  return {key: 'tracking', label: '追踪中', c1: '#0ea5e9', c2: '#38d2ee', flowDur: '3.6s', active: true};
+}
+function _daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(dateStr + 'T00:00:00');
+  if (isNaN(d.getTime())) return null;
+  const now = new Date(); now.setHours(0,0,0,0);
+  return Math.round((d - now) / 86400000);
+}
+function _cubicPath(x1, y1, x2, y2, bend = 0.24, seed = 0) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+  const sign = (seed % 2 === 0 ? 1 : -1);
+  const w1 = bend * len * sign;
+  const w2 = -bend * 0.65 * len * sign;
+  const c1x = x1 + dx * 0.34 + nx * w1, c1y = y1 + dy * 0.34 + ny * w1;
+  const c2x = x1 + dx * 0.68 + nx * w2, c2y = y1 + dy * 0.68 + ny * w2;
+  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+}
+function _caseTokens(c) {
+  const txt = `${c.subject || ''} ${c.hypothesis || ''}`.toUpperCase();
+  return new Set((txt.match(/[A-Z0-9]{5,}/g) || []).slice(0, 6));
+}
+
+function renderCotGraph() {
+  const vp = document.getElementById('cotViewport');
+  const sel = document.getElementById('cotStoreSel');
+  if (!vp || !sel) return;
+  const target = cachedTargets.find(t => String(t.id) === String(sel.value)) || cachedTargets[0];
+  if (!target) {
+    vp.innerHTML = `<text x="700" y="380" text-anchor="middle" fill="#64748b" font-size="16">请先在客户端添加店铺并完成一次巡检</text>`;
+    document.getElementById('cotMetaCount').textContent = '0 链';
+    return;
+  }
+  let mem = {};
+  try { mem = JSON.parse(target.memory_json || '{}') || {}; } catch { mem = {}; }
+  const activeCases = (mem.active_cases || []).map((c, i) => ({...c, _bucket: 'active', _origIdx: i}));
+  const archCases = (mem.archived_cases || []).map((c, i) => ({...c, _bucket: 'archived', _origIdx: i}));
+  const allCases = [...activeCases, ...archCases].filter(c => {
+    const meta = _cotStatusMeta(c.status);
+    return cotFilter === 'all' || meta.key === cotFilter;
+  });
+
+  document.getElementById('cotMetaCount').textContent = `${allCases.length} 链 · ${activeCases.length} 活跃`;
+  const cx = 700, cy = 380;
+  let defsHtml = '';
+  let bgHtml = '';
+  let lineHtml = '';
+  let flowHtml = '';
+  let nodeHtml = '';
+
+  // Subtle concentric orbital halo rings around Store Core
+  [92, 175, 290].forEach((r, idx) => {
+    bgHtml += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(56,210,238,${0.12 - idx * 0.03})" stroke-width="1" stroke-dasharray="${idx === 1 ? '4 8' : 'none'}" />`;
+  });
+
+  // Compute organic 360° golden-angle-like radial placements
+  const n = allCases.length;
+  const chainTipCoords = [];
+  window._cotCaseMap = {};
+
+  allCases.forEach((c, idx) => {
+    const meta = _cotStatusMeta(c.status);
+    const angle = (-Math.PI * 0.82) + (idx / Math.max(1, n)) * Math.PI * 2 + (idx % 2 === 0 ? -0.09 : 0.11);
+    const slices = Array.isArray(c.slices) && c.slices.length ? c.slices : ['初始观察'];
+    const totalNodes = slices.length;
+    const baseDist = 148;
+    const stepDist = Math.min(115, 360 / Math.max(2, totalNodes));
+    const daysLeft = _daysUntil(c.max_window_until);
+    const isUrgent = meta.active && daysLeft !== null && daysLeft <= 2;
+
+    const gradId = `cg_${idx}`;
+    const tipColor = isUrgent ? '#f59e0b' : meta.c2;
+    defsHtml += `<linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="${meta.c1}" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="${tipColor}" stop-opacity="1" />
+    </linearGradient>`;
+
+    const pts = [];
+    for (let s = 0; s < totalNodes; s++) {
+      const wave = Math.sin(s * 1.15 + idx * 1.7) * 0.16;
+      const a = angle + wave;
+      const dist = baseDist + s * stepDist;
+      pts.push({x: cx + Math.cos(a) * dist, y: cy + Math.sin(a) * dist, text: slices[s], sliceIdx: s});
+    }
+    chainTipCoords.push({pts, c, idx, tokens: _caseTokens(c)});
+
+    // Draw sweeping bezier segments: Core -> Node0 -> Node1 -> ...
+    let prevX = cx, prevY = cy;
+    pts.forEach((pt, s) => {
+      const pathId = `cp_${idx}_${s}`;
+      const d = _cubicPath(prevX, prevY, pt.x, pt.y, s === 0 ? 0.22 : 0.18, idx + s);
+      const isLast = s === totalNodes - 1;
+      const strokeW = isLast ? (isUrgent ? 3.2 : 2.6) : 1.7 + s * 0.2;
+      const isSel = cotSelectedKey && cotSelectedKey.startsWith(`${idx}:`);
+      const op = cotSelectedKey && !isSel ? 0.28 : 0.92;
+
+      // 1) Static ambient glowing cable
+      lineHtml += `<path d="${d}" fill="none" stroke="url(#${gradId})" stroke-width="${strokeW}" opacity="${op * 0.85}" filter="url(#glowLine)" />`;
+      // 2) Flowing comet signal from root -> tip continuously!
+      if (meta.active || isSel) {
+        const dur = (parseFloat(meta.flowDur) + s * 0.35).toFixed(2) + 's';
+        flowHtml += `<path id="${pathId}" d="${d}" fill="none" stroke="#e0f9ff" stroke-width="${strokeW * 0.9}" opacity="${op}" class="cot-flow-path" style="--flow-dur:${dur};" filter="url(#glowLine)" />`;
+        if (isLast) {
+          flowHtml += `<circle r="3.4" fill="${tipColor}" filter="url(#glowNode)" opacity="${op}"><animateMotion dur="${dur}" repeatCount="indefinite" path="${d}" /></circle>`;
+        }
+      }
+      prevX = pt.x; prevY = pt.y;
+    });
+
+    // Optional rollback aborted dashed branch
+    if (meta.key === 'rollback_next' && pts.length >= 1) {
+      const pivot = pts[Math.max(0, pts.length - 2)];
+      const bx = pivot.x + Math.cos(angle + 0.72) * 74;
+      const by = pivot.y + Math.sin(angle + 0.72) * 74;
+      const bd = _cubicPath(pivot.x, pivot.y, bx, by, 0.28, idx + 9);
+      lineHtml += `<path d="${bd}" fill="none" stroke="#f43f5e" stroke-width="1.5" stroke-dasharray="5 5" opacity="0.65" />`;
+      nodeHtml += `<g opacity="0.72"><circle cx="${bx}" cy="${by}" r="6.5" fill="rgba(244,63,94,0.22)" stroke="#f43f5e" stroke-width="1.4" stroke-dasharray="2 2" />
+        <text x="${bx}" y="${by + 18}" text-anchor="middle" fill="#fda4af" font-size="10.5">已回滚废弃</text></g>`;
+    }
+
+    // Dynamic neuron sizes: older slices small -> newer / urgent / near-deadline larger + pulsing halo!
+    pts.forEach((pt, s) => {
+      const isLast = s === totalNodes - 1;
+      const nodeKey = `${idx}:${s}`;
+      window._cotCaseMap[nodeKey] = {caseObj: c, sliceIdx: s, sliceText: pt.text, meta, targetId: target.id, daysLeft, isUrgent};
+      const baseR = 6.5 + (s / Math.max(1, totalNodes - 1)) * 5.2;
+      const r = isLast ? (isUrgent ? 17.5 : (meta.active ? 14.5 : (meta.key === 'validated' ? 14 : 10.5))) : baseR;
+      const fillC = isLast && isUrgent ? '#f59e0b' : (isLast ? tipColor : meta.c1);
+      const isDim = cotSelectedKey && !cotSelectedKey.startsWith(`${idx}:`);
+      const isExactSel = cotSelectedKey === nodeKey;
+
+      let g = `<g class="cot-node" opacity="${isDim ? 0.26 : 1}" onclick="selectCotNode('${nodeKey}')">`;
+      if (isLast && (meta.active || isUrgent || isExactSel)) {
+        g += `<circle cx="${pt.x}" cy="${pt.y}" r="${r + 9}" fill="none" stroke="${fillC}" stroke-width="1.6" opacity="0.6" class="cot-pulse-ring" />`;
+      }
+      g += `<circle cx="${pt.x}" cy="${pt.y}" r="${r * 2.1}" fill="${fillC}" opacity="${meta.key === 'stopped' ? 0.14 : 0.24}" filter="url(#glowNode)" />`;
+      g += `<circle class="core-bead" cx="${pt.x}" cy="${pt.y}" r="${r}" fill="${fillC}" fill-opacity="${meta.key === 'stopped' ? 0.28 : 0.56}" stroke="${fillC}" stroke-width="${isExactSel ? 2.2 : 1.3}" filter="url(#glowNode)" />`;
+      g += `<circle cx="${pt.x}" cy="${pt.y}" r="${Math.max(2.6, r * 0.42)}" fill="${meta.key === 'stopped' ? '#94a3b8' : '#ffffff'}" filter="url(#glowNode)" opacity="${meta.key === 'stopped' ? 0.5 : 0.96}" />`;
+
+      if (meta.key === 'validated' && isLast) {
+        g += `<text x="${pt.x}" y="${pt.y + 4.5}" text-anchor="middle" fill="#052e16" font-size="13" font-weight="800">✓</text>`;
+      } else if (meta.key === 'stopped' && isLast) {
+        g += `<text x="${pt.x}" y="${pt.y + 4}" text-anchor="middle" fill="#cbd5e1" font-size="11" font-weight="700">×</text>`;
+      }
+
+      const dtMatch = String(pt.text || '').match(/\d{4}-\d{2}-\d{2}/);
+      const dayLbl = dtMatch ? dtMatch[0].slice(5) : `S${s + 1}`;
+      if (isLast) {
+        const subj = String(c.subject || '未命名议题');
+        const shortS = subj.length > 16 ? subj.slice(0, 15) + '…' : subj;
+        const badgeW = Math.max(96, shortS.length * 11 + 26);
+        const sideRight = Math.cos(angle) >= 0;
+        const lx = pt.x + (sideRight ? r + 12 : -(r + 12 + badgeW));
+        const ly = pt.y - 14;
+        g += `<rect x="${lx}" y="${ly}" width="${badgeW}" height="28" rx="8" fill="rgba(10,19,30,0.86)" stroke="${fillC}" stroke-opacity="0.58" stroke-width="1" />`;
+        g += `<text x="${lx + badgeW / 2}" y="${ly + 18}" text-anchor="middle" fill="#eaf4fc" font-size="11.5" font-weight="600">${escHtml(shortS)}</text>`;
+        if (daysLeft !== null && meta.active) {
+          const dlTxt = daysLeft < 0 ? `逾期${Math.abs(daysLeft)}天` : (daysLeft === 0 ? '今日复盘' : `余${daysLeft}天`);
+          g += `<text x="${pt.x}" y="${pt.y + r + 15}" text-anchor="middle" fill="${isUrgent ? '#fbbf24' : '#7dd3e8'}" font-size="10.5" font-weight="600">${dlTxt}</text>`;
+        }
+      } else {
+        g += `<text x="${pt.x}" y="${pt.y + r + 13}" text-anchor="middle" fill="#7c96aa" font-size="10">${escHtml(dayLbl)}</text>`;
+      }
+      g += `</g>`;
+      nodeHtml += g;
+    });
+  });
+
+  // Subtle cross-synapse gossamer hairlines linking related cases sharing SKU tokens
+  for (let i = 0; i < chainTipCoords.length; i++) {
+    for (let j = i + 1; j < chainTipCoords.length; j++) {
+      const a = chainTipCoords[i], b = chainTipCoords[j];
+      const shared = [...a.tokens].some(tk => b.tokens.has(tk));
+      if (shared) {
+        const pa = a.pts[Math.floor(a.pts.length / 2)], pb = b.pts[Math.floor(b.pts.length / 2)];
+        const d = _cubicPath(pa.x, pa.y, pb.x, pb.y, 0.25, i + j);
+        bgHtml += `<path d="${d}" fill="none" stroke="rgba(125,211,232,0.22)" stroke-width="1" stroke-dasharray="3 6" />`;
+      }
+    }
+  }
+
+  // Central hollow cosmic Store Core ring (matches approved sci-fi design!)
+  const storeLbl = String(target.name || '店铺核心');
+  const shortCore = storeLbl.length > 14 ? storeLbl.slice(0, 13) + '…' : storeLbl;
+  let spokesHtml = '';
+  for (let k = 0; k < 8; k++) {
+    const a = k * (Math.PI / 4);
+    const r2 = k % 2 === 0 ? 82 : 70;
+    const x1 = cx + Math.cos(a) * 60, y1 = cy + Math.sin(a) * 60;
+    const x2 = cx + Math.cos(a) * r2, y2 = cy + Math.sin(a) * r2;
+    spokesHtml += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="rgba(100,195,225,0.22)" stroke-width="0.9" /><circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="1.9" fill="rgba(125,211,232,0.48)" />`;
+  }
+  const coreHtml = `<g class="cot-node" onclick="cotSelectedKey='';document.getElementById('cotInspector').classList.remove('open');renderCotGraph();">
+    ${spokesHtml}
+    <circle cx="${cx}" cy="${cy}" r="66" fill="none" stroke="rgba(82,208,238,0.26)" stroke-width="0.95" stroke-dasharray="6 6" />
+    <circle cx="${cx}" cy="${cy}" r="58" fill="none" stroke="rgba(56,210,238,0.34)" stroke-width="1.2" class="cot-pulse-ring" />
+    <circle cx="${cx}" cy="${cy}" r="54" fill="url(#coreGrad)" filter="url(#glowCore)" stroke="#67e8f9" stroke-width="1.8" />
+    <circle cx="${cx}" cy="${cy}" r="48" fill="none" stroke="rgba(125,225,250,0.24)" stroke-width="0.9" />
+    <text x="${cx}" y="${cy - 10}" text-anchor="middle" fill="#eef8ff" font-size="11.5" font-weight="600">Store Core</text>
+    <rect x="${cx - 42}" y="${cy - 2}" width="84" height="17" rx="8.5" fill="rgba(12,30,48,0.85)" stroke="rgba(103,232,249,0.42)" stroke-width="0.9" />
+    <text x="${cx}" y="${cy + 10.5}" text-anchor="middle" fill="#baebfc" font-size="8.8" font-weight="500">${escHtml(shortCore)}</text>
+    <text x="${cx}" y="${cy + 29}" text-anchor="middle" fill="rgba(125,175,200,0.82)" font-size="9">${escHtml(target.platform || '')}</text>
+  </g>`;
+
+  const svg = document.getElementById('cotSvg');
+  const oldDefs = svg.querySelector('#cotDynDefs');
+  if (oldDefs) oldDefs.remove();
+  const defsEl = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+  defsEl.id = 'cotDynDefs';
+  defsEl.innerHTML = defsHtml;
+  svg.appendChild(defsEl);
+
+  vp.innerHTML = bgHtml + lineHtml + flowHtml + nodeHtml + coreHtml + (allCases.length === 0 ? `<text x="${cx}" y="${cy + 108}" text-anchor="middle" fill="#7c96aa" font-size="14">当前筛选下暂无思维链议题（跑一轮巡检会自动生长神经元）</text>` : '');
+  applyCotTransform();
+}
+
+function selectCotNode(nodeKey) {
+  cotSelectedKey = nodeKey;
+  renderCotGraph();
+  const info = (window._cotCaseMap || {})[nodeKey];
+  const box = document.getElementById('cotInspector');
+  if (!info || !box) return;
+  const {caseObj: c, sliceIdx, sliceText, meta, targetId, daysLeft, isUrgent} = info;
+  const slices = Array.isArray(c.slices) ? c.slices : [];
+  const pts = (slices.length > 1 ? slices : ['a', 'b']).map((_, i, arr) => {
+    const x = 4 + (i / Math.max(1, arr.length - 1)) * 268;
+    const y = 34 - ((i + 1) / arr.length) * 20 - Math.sin(i * 1.9) * 5;
+    return `${x.toFixed(1)},${Math.max(4, Math.min(36, y)).toFixed(1)}`;
+  }).join(' ');
+
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px;">
+      <div>
+        <div style="font-size:13.5px;font-weight:700;color:#eaf6ff;">${escHtml(c.subject || '未命名议题')}</div>
+        <div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;">
+          <span class="badge" style="background:rgba(56,210,238,0.16);color:${meta.c2};border:1px solid ${meta.c2}66;">${escHtml(meta.label)}</span>
+          <span class="badge b-blue">第 ${sliceIdx + 1}/${slices.length || 1} 切片</span>
+          ${daysLeft !== null && meta.active ? `<span class="badge ${isUrgent ? 'b-yellow' : 'b-blue'}">${daysLeft < 0 ? '逾期 ' + Math.abs(daysLeft) + ' 天' : '余 ' + daysLeft + ' 天'}</span>` : ''}
+        </div>
+      </div>
+      <button class="btn-sm btn-ghost" style="padding:2px 7px;" onclick="cotSelectedKey='';document.getElementById('cotInspector').classList.remove('open');renderCotGraph();">×</button>
+    </div>
+    <div style="font-size:12px;color:#dbeafe;background:rgba(14,165,201,0.10);border-left:2px solid #38d2ee;padding:6px 9px;border-radius:4px;margin-bottom:9px;">${escHtml(sliceText || '')}</div>
+    <div style="font-size:11.5px;color:#94a3b8;line-height:1.55;">
+      <div><b style="color:#cbd5e1;">假设：</b>${escHtml(c.hypothesis || '—')}</div>
+      <div><b style="color:#cbd5e1;">基线：</b>${escHtml(c.baseline || '—')}</div>
+      <div><b style="color:#4ade80;">达标：</b>${escHtml(c.if_pass || '—')}</div>
+      <div><b style="color:#fda4af;">失败：</b>${escHtml(c.if_fail || '—')}</div>
+    </div>
+    <svg viewBox="0 0 276 40" style="width:100%;height:40px;margin:10px 0 8px;">
+      <polyline points="${pts}" fill="none" stroke="${meta.c2}" stroke-width="2" stroke-linecap="round" filter="url(#glowLine)" />
+    </svg>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+      ${meta.key !== 'validated' ? `<button class="btn-sm btn-green" onclick="setCotCaseStatus(${targetId}, '${jsArg(c.subject || '')}', 'validated')">✓ 成功结案</button>` : ''}
+      ${meta.key !== 'stopped' ? `<button class="btn-sm btn-red" onclick="setCotCaseStatus(${targetId}, '${jsArg(c.subject || '')}', 'stopped')">× 止损结案</button>` : ''}
+      ${!meta.active ? `<button class="btn-sm btn-ghost" onclick="setCotCaseStatus(${targetId}, '${jsArg(c.subject || '')}', 'tracking')">↻ 恢复追踪</button>` : ''}
+    </div>`;
+  box.classList.add('open');
+}
+
+async function setCotCaseStatus(targetId, subject, newStatus) {
+  const t = cachedTargets.find(x => x.id === targetId);
+  if (!t) return;
+  let mem = {};
+  try { mem = JSON.parse(t.memory_json || '{}') || {}; } catch { mem = {}; }
+  const act = Array.isArray(mem.active_cases) ? mem.active_cases : [];
+  const arch = Array.isArray(mem.archived_cases) ? mem.archived_cases : [];
+  const isClosing = (newStatus === 'validated' || newStatus === 'stopped');
+  if (isClosing) {
+    const idx = act.findIndex(x => (x.subject || '') === subject);
+    if (idx >= 0) {
+      const item = {...act.splice(idx, 1)[0], status: newStatus, closed_at: new Date().toISOString().slice(0, 10)};
+      arch.unshift(item);
+    } else {
+      const aidx = arch.findIndex(x => (x.subject || '') === subject);
+      if (aidx >= 0) arch[aidx].status = newStatus;
+    }
+  } else {
+    const aidx = arch.findIndex(x => (x.subject || '') === subject);
+    if (aidx >= 0) {
+      const item = {...arch.splice(aidx, 1)[0], status: 'tracking'};
+      act.unshift(item);
+    }
+  }
+  mem.active_cases = act; mem.archived_cases = arch;
+  const r = await fetch(`/api/targets/${targetId}/memory`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({memory: mem})
+  });
+  if (r.ok) {
+    t.memory_json = JSON.stringify(mem);
+    cotSelectedKey = '';
+    document.getElementById('cotInspector').classList.remove('open');
+    renderCotGraph();
+    toast('思维链状态已更新');
+  }
+}
+
 </script>
 </body>
 </html>
