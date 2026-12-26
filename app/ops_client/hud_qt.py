@@ -2272,7 +2272,12 @@ class StoreCopilotHud(QWidget):
         self.plat_cb.blockSignals(True)
         self.plat_cb.clear()
         selected_idx = -1
+        plan_targets = [t for t in targets if t.get("in_plan")]
         if targets:
+            if plan_targets:
+                self.plat_cb.addItem(f"🗓 按计划批量巡检 ({len(plan_targets)}店)", {"kind": "batch_plan"})
+                if saved_tid == "batch_plan":
+                    selected_idx = self.plat_cb.count() - 1
             for t in targets:
                 badge = self._mode_badge(t)
                 label = f"{t.get('name')} · {t.get('platform')} ({badge})"
@@ -2302,6 +2307,10 @@ class StoreCopilotHud(QWidget):
         if data.get("kind") == "plan":
             self._fill_platforms()
             self.open_plan_modal()
+            return
+        if data.get("kind") == "batch_plan":
+            self.cfg["last_target_id"] = "batch_plan"
+            save_config(self.cfg)
             return
         new_plat = data.get("platform") or self.cfg.get("platform") or "SHEIN"
         if data.get("kind") == "target":
@@ -2582,6 +2591,19 @@ class StoreCopilotHud(QWidget):
         )
         dlg.setFixedWidth(520)
 
+        top_row = QHBoxLayout()
+        run_plan_btn = QPushButton("▶ 立即按计划批量巡检")
+        run_plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        run_plan_btn.setStyleSheet(
+            "QPushButton { background:rgba(14,165,201,0.30); color:#e0f7fc; border:1px solid rgba(56,210,238,0.65);"
+            "border-radius:7px; padding:5px 12px; font-size:12px; font-weight:600; }"
+            "QPushButton:hover { background:rgba(14,165,201,0.48); }"
+            "QPushButton:disabled { opacity:0.4; background:rgba(30,41,59,0.5); color:#64748b; border-color:rgba(100,116,139,0.3); }"
+        )
+        top_row.addWidget(run_plan_btn)
+        top_row.addStretch(1)
+        dlg.content_lay.addLayout(top_row)
+
         box = QVBoxLayout()
         box.setSpacing(6)
         dlg.content_lay.addLayout(box)
@@ -2599,6 +2621,7 @@ class StoreCopilotHud(QWidget):
                     self.cached_targets = [saved if x.get("id") == saved["id"] else x for x in self.cached_targets]
                     self.cfg["cached_targets"] = self.cached_targets
                     save_config(self.cfg)
+                    self._fill_platforms()
             except Exception as e:
                 self.show_toast(f"⚠️ 更新失败：{e}")
             _render()
@@ -2607,6 +2630,8 @@ class StoreCopilotHud(QWidget):
             self._clear_layout_recursive(box)
             in_list = [t for t in self.cached_targets if t.get("in_plan")]
             out_list = [t for t in self.cached_targets if not t.get("in_plan")]
+            run_plan_btn.setEnabled(len(in_list) > 0)
+            run_plan_btn.setText(f"▶ 立即按计划批量巡检（{len(in_list)} 店）" if in_list else "▶ 立即按计划批量巡检（请先加入店铺）")
 
             h1 = QLabel(f"✅ 已在计划中（{len(in_list)}）")
             h1.setStyleSheet("color:#4ade80; font-size:12px; font-weight:700; background:transparent; border:none; padding-top:4px;")
@@ -2652,8 +2677,16 @@ class StoreCopilotHud(QWidget):
                 rh.addWidget(addb)
                 box.addWidget(r)
 
+        trigger_batch = [False]
+        def _go_batch():
+            trigger_batch[0] = True
+            dlg.accept()
+        run_plan_btn.clicked.connect(_go_batch)
+
         _render()
         dlg.exec()
+        if trigger_batch[0]:
+            self.start_scan(force_batch_plan=True)
 
     def show_toast(self, msg: str, ms: int = 3000):
         self.toast_lbl.setText(msg)
@@ -3246,7 +3279,7 @@ class StoreCopilotHud(QWidget):
             self.show()
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
 
-    def start_scan(self):
+    def start_scan(self, force_batch_plan: bool = False):
         if self._scan_running:
             return
         if not self.cfg.get("configured"):
@@ -3256,6 +3289,26 @@ class StoreCopilotHud(QWidget):
             self.show_toast("⚠️ 当前未连接 NAS，请先检查网络或点击绿点配置", 3500)
             self._sync_nas_async()
             return
+
+        cur_data = self.plat_cb.currentData() if hasattr(self, "plat_cb") else None
+        is_batch = force_batch_plan or (isinstance(cur_data, dict) and cur_data.get("kind") == "batch_plan")
+        local_paths = self.cfg.get("local_rdp_paths") or {}
+
+        if is_batch:
+            queue = []
+            for t in (self.cached_targets or []):
+                if t.get("in_plan"):
+                    mt = dict(t)
+                    mt["local_rdp_path"] = local_paths.get(str(t.get("id")), "")
+                    queue.append(mt)
+            if not queue:
+                self.show_toast("⚠️ 本地巡检计划为空，请先加入需要巡检的店铺", 3000)
+                self.open_plan_modal()
+                return
+        else:
+            active_target = self._active_target()
+            queue = [active_target] if active_target else [None]
+
         self._scan_running = True
         self._scan_stop.clear()
         self.scan_btn.setEnabled(False)
@@ -3269,7 +3322,7 @@ class StoreCopilotHud(QWidget):
         self._saved_orb_pos = (self.orb.x, self.orb.y) if self.orb else (140, 560)
         self._bar_anim_active = False
         self._drawer_anim_active = False
-        self.scan_pill.set_text("正在查找目标浏览器窗口...")
+        self.scan_pill.set_text(f"准备批量巡检（共 {len(queue)} 店）..." if is_batch else "正在查找目标浏览器窗口...")
         self.scan_pill.show_bottom_right()
         self.state = "orb"
         self.drawer_widget.hide()
@@ -3280,14 +3333,8 @@ class StoreCopilotHud(QWidget):
 
         chat_mid = self.mod_cb.currentData()
         model_name = self.mod_cb.currentText()
-        active_target = self._active_target()
-        prefer_incog = bool(active_target.get("incognito")) if active_target else bool(self.cfg.get("prefer_incognito", False))
-
-        def _prog(msg: str, step: int = 0, total: int = 0):
-            self.sig.scan_progress.emit(step, total, msg)
 
         def _hide_cap():
-            # With WDA_EXCLUDEFROMCAPTURE active, OS screenshots ALREADY exclude all our windows — 0 blink, 0 wait!
             if self._exclude_ok:
                 return
             if self.state != "orb":
@@ -3303,25 +3350,83 @@ class StoreCopilotHud(QWidget):
                 self.sig.show_after_cap.emit()
 
         def _worker():
-            try:
-                res = run_quick_scan(
-                    nas_url=self.cfg["nas_url"],
-                    operator=self.cfg["operator"],
-                    platform=self.cfg["platform"],
-                    store_name="",
-                    chat_model_id=chat_mid,
-                    access_code=self.cfg.get("access_code", ""),
-                    stop_event=self._scan_stop,
-                    on_progress=_prog,
-                    model_name=model_name,
-                    before_capture=_hide_cap,
-                    after_capture=_show_cap,
-                    prefer_incognito=prefer_incog,
-                    target=active_target or None,
-                )
-            except Exception as e:
-                res = {"ok": False, "reply": f"巡检异常：{e}"}
-            self.sig.scan_finished.emit(res)
+            if not is_batch:
+                tgt = queue[0]
+                prefer_incog = bool(tgt.get("incognito")) if tgt else bool(self.cfg.get("prefer_incognito", False))
+                plat = (tgt.get("platform") if tgt else None) or self.cfg["platform"]
+                try:
+                    res = run_quick_scan(
+                        nas_url=self.cfg["nas_url"],
+                        operator=self.cfg["operator"],
+                        platform=plat,
+                        store_name="",
+                        chat_model_id=chat_mid,
+                        access_code=self.cfg.get("access_code", ""),
+                        stop_event=self._scan_stop,
+                        on_progress=lambda m, st=0, tot=0: self.sig.scan_progress.emit(st, tot, m),
+                        model_name=model_name,
+                        before_capture=_hide_cap,
+                        after_capture=_show_cap,
+                        prefer_incognito=prefer_incog,
+                        target=tgt,
+                    )
+                except Exception as e:
+                    res = {"ok": False, "reply": f"巡检异常：{e}"}
+                self.sig.scan_finished.emit(res)
+                return
+
+            # Batch patrol plan: run each planned store sequentially; Esc/hotkey aborts whole queue cleanly
+            total_tasks = 0
+            total_rems = 0
+            done_cnt = 0
+            lines = []
+            for idx, tgt in enumerate(queue, 1):
+                if self._scan_stop.is_set():
+                    lines.append(f"⏹ 第 {idx} 店「{tgt.get('name')}」起已因急停跳过")
+                    break
+                tname = tgt.get("name") or tgt.get("platform")
+                plat = tgt.get("platform") or self.cfg["platform"]
+                prefix = f"[店 {idx}/{len(queue)} · {tname}] "
+                self.sig.scan_progress.emit(0, 0, f"{prefix}启动巡检...")
+                try:
+                    r_one = run_quick_scan(
+                        nas_url=self.cfg["nas_url"],
+                        operator=self.cfg["operator"],
+                        platform=plat,
+                        store_name="",
+                        chat_model_id=chat_mid,
+                        access_code=self.cfg.get("access_code", ""),
+                        stop_event=self._scan_stop,
+                        on_progress=lambda m, st=0, tot=0, pf=prefix: self.sig.scan_progress.emit(st, tot, pf + m),
+                        model_name=model_name,
+                        before_capture=_hide_cap,
+                        after_capture=_show_cap,
+                        prefer_incognito=bool(tgt.get("incognito")),
+                        target=tgt,
+                    )
+                    if r_one.get("stopped"):
+                        lines.append(f"⏹ {tname}（{plat}）：已手动急停")
+                        break
+                    done_cnt += 1
+                    at = int(r_one.get("added_tasks") or 0)
+                    ar = int(r_one.get("added_reminders") or 0)
+                    total_tasks += at
+                    total_rems += ar
+                    st_icon = "✅" if r_one.get("ok") else "⚠️"
+                    lines.append(f"{st_icon} {tname}（{plat}）：新增任务 {at} 条、提醒 {ar} 条")
+                except Exception as e:
+                    lines.append(f"⚠️ {tname}（{plat}）异常：{e}")
+
+            summary_reply = (
+                f"🗓 【批量巡检计划完成】共巡检 {done_cnt}/{len(queue)} 家店铺，"
+                f"合计新增任务 {total_tasks} 条、提醒 {total_rems} 条：\n" + "\n".join(lines)
+            )
+            self.sig.scan_finished.emit({
+                "ok": True,
+                "reply": summary_reply,
+                "added_tasks": total_tasks,
+                "added_reminders": total_rems,
+            })
 
         threading.Thread(target=_worker, daemon=True).start()
 

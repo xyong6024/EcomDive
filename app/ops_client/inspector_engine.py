@@ -276,6 +276,71 @@ SAFE_HOTKEYS = {
 }
 
 
+def _read_latest_download(since_ts: float, max_rows: int = 35) -> str:
+    """Read the newest exported .csv/.xlsx/.xls file in Windows Downloads folder (0 visual steps!)."""
+    import csv
+    dl_dir = Path.home() / "Downloads"
+    if not dl_dir.exists():
+        return "（未找到 Downloads 下载目录）"
+    cutoff = max(since_ts - 60.0, time.time() - 600.0)
+    cands = []
+    for f in dl_dir.iterdir():
+        if not f.is_file():
+            continue
+        suf = f.suffix.lower()
+        if suf not in (".csv", ".xlsx", ".xls"):
+            continue
+        try:
+            mt = f.stat().st_mtime
+            if mt >= cutoff:
+                cands.append((mt, f))
+        except Exception:
+            pass
+    if not cands:
+        return "（下载目录中暂未发现刚导出的 CSV/Excel 文件，可能仍在下载中或尚未点击确认导出）"
+    cands.sort(key=lambda x: x[0], reverse=True)
+    target_f = cands[0][1]
+    try:
+        rows_out = []
+        headers = []
+        if target_f.suffix.lower() == ".csv":
+            txt = ""
+            for enc in ("utf-8-sig", "utf-8", "gb18030"):
+                try:
+                    txt = target_f.read_text(encoding=enc)
+                    break
+                except Exception:
+                    continue
+            reader = list(csv.reader(io.StringIO(txt)))
+            if reader:
+                headers = [str(c).strip() for c in reader[0]]
+                for row in reader[1 : max_rows + 1]:
+                    if any(str(x).strip() for x in row):
+                        rows_out.append(" | ".join(str(x).strip()[:40] for x in row[:14]))
+        else:
+            import openpyxl
+            wb = openpyxl.load_workbook(target_f, read_only=True, data_only=True)
+            ws = wb.active
+            it = ws.iter_rows(values_only=True)
+            first = next(it, None)
+            if first:
+                headers = [str(c).strip() if c is not None else "" for c in first]
+            for idx, row in enumerate(it):
+                if idx >= max_rows:
+                    break
+                if any(v is not None and str(v).strip() for v in row):
+                    rows_out.append(" | ".join((str(v).strip()[:40] if v is not None else "") for v in row[:14]))
+            wb.close()
+        total_hint = f"前 {len(rows_out)} 行"
+        return (
+            f"已解析最新导出文件「{target_f.name}」（{total_hint}）\n"
+            f"列名: {', '.join(headers[:16])}\n"
+            + "\n".join(rows_out)
+        )[:3800]
+    except Exception as e:
+        return f"读取导出文件「{target_f.name}」失败：{e}"
+
+
 def _open_incognito_url(url: str):
     """Open a clean Chrome Incognito (or Edge InPrivate) window."""
     if not url or not url.startswith(("http://", "https://")):
@@ -755,8 +820,9 @@ def run_quick_scan(
                 '  "store_name": "从截图识别到的真实店铺名称/ID（如看不到则留空）",\n'
                 '  "current_goal": "你当前正在推进的阶段性目标（例如：排查履约超时单 → 核查高曝光低转化款 → 查结算运费补贴），每步更新",\n'
                 '  "page_name": "当前页面名称",\n'
-                '  "findings": "本页提取到的关键经营数据、异常指标或规则（尽量带具体数字与SKU）",\n'
-                '  "action": "click | search_input | scroll | hotkey | open_url | focus_window | query_doc | calc_margin | open_incognito | wait_human | done",\n'
+                '  "findings": "本页提取到的关键经营数据、异常指标或规则（纯展开菜单/加载中/关弹窗等无新数据时请留空字符串，不要写废话）",\n'
+                '  "ledger_entries": ["可选：将本页新查实的SKU/模块指标写成1行无损紧凑卡片，如 SPKABS2021B|曝光2861|CTR5.49%|CVR0.64%|现价$13.99（可一次批量写本屏多个SKU，永久保留防重看）"],\n'
+                '  "action": "click | search_input | scroll | hotkey | open_url | focus_window | query_doc | read_latest_download | calc_margin | open_incognito | wait_human | done",\n'
                 '  "hotkey": "hotkey时使用，仅限安全导航键：esc | alt+left(后退) | alt+right(前进) | ctrl+tab | ctrl+shift+tab | alt+tab | ctrl+t | pgdn | pgup | f5",\n'
                 '  "window_keyword": "focus_window时要切到前台的窗口关键词（必须从下方可见窗口列表里选真实存在的标题片段，如 SHEIN / Chrome / 紫鸟）",\n'
                 '  "x": 整数(0-1000归一化坐标),\n'
@@ -769,7 +835,7 @@ def run_quick_scan(
                 '  "target_label": "要点击的菜单/按钮文字",\n'
                 '  "reason": "你为什么决定下一步这样做（体现操盘手思考链路）"\n'
                 "}\n"
-                "遇到登录页、密码、验证码或二次验证才返回 action='wait_human'；如果当前窗口或紫鸟账号列表里没找到目标卖家后台，请像真人一样自主解决：先用 action='hotkey'（如 ctrl+tab/alt+tab 看现有标签/窗口），没有就用 action='open_url' 打开浏览器；不知道后台地址或某个网页/搜索引擎打不开时，自己换当前网络可访问的搜索引擎或入口找到官方商家后台并点进去。只有真正卡在登录/密码/验证码才弹窗喊人。需要精确算净利/补贴返回 action='calc_margin'；收集齐核心根因返回 action='done'（至少覆盖多个关键模块如订单履约、商品流量、价格/营销、财务结算中的 2-3 个，避免只看首页就草率 done）。"
+                "遇到登录页、密码、验证码或二次验证才返回 action='wait_human'；如果当前窗口或紫鸟账号列表里没找到目标卖家后台，请像真人一样自主解决：先用 action='hotkey'（如 ctrl+tab/alt+tab 看现有标签/窗口），没有就用 action='open_url' 打开浏览器；不知道后台地址或某个网页/搜索引擎打不开时，自己换当前网络可访问的搜索引擎或入口找到官方商家后台并点进去。只有真正卡在登录/密码/验证码才弹窗喊人。支持点后台「导出」后立刻用 action='read_latest_download' 本地读取刚下载的 Excel/CSV（不占视觉步数）；不能导出的流量指标请在列表页按异常排序一屏屏批量抄进 ledger_entries。需要精确算净利/补贴返回 action='calc_margin'；查完计划模块（订单履约、商品流量诊断、营销/活动、财务结算、前台竞品）后主动返回 action='done'。"
             )
 
             demo_mode_hit = False
@@ -779,7 +845,10 @@ def run_quick_scan(
             last_click_xy = None
             same_click_streak = 0
             visited_pages: List[str] = []
-            current_goal = "先确认已在目标卖家后台并识别真实店铺名，再按异常线索逐一深挖关键模块（履约/流量/价格与营销/结算）"
+            audit_ledger: List[str] = []
+            no_progress_streak = 0
+            last_page_seen = ""
+            current_goal = "先确认已在目标卖家后台并识别真实店铺名，再按异常线索逐一深挖关键模块（履约/流量诊断/价格与营销/结算）"
             step = 0
             tool_streak = 0
             reuse_last_capture = False
@@ -836,14 +905,16 @@ def run_quick_scan(
                             pass
 
                 visited_line = " → ".join(visited_pages[-20:]) if visited_pages else "（尚未访问任何页面）"
+                ledger_text = "\n".join(f"- {x}" for x in audit_ledger[-50:]) if audit_ledger else "（尚无已记录账本项）"
                 open_win_titles = [w["title"][:40] for w in _list_visible_windows()[:8]]
                 step_prompt = (
                     f"第 {step}/{total_steps} 步巡检截屏（请用 0-1000 归一化比例坐标输出 x,y，正中心为 500,500）。"
                     f"{loop_hint}\n"
                     f"当前阶段性目标：{current_goal}\n"
-                    f"当前桌面可见窗口（如果列表和紫鸟里都没看到 {platform} 后台，请自己用 hotkey 切标签或用 open_url 打开新浏览器进入后台，只有遇到登录/验证码才 wait_human）：{', '.join(open_win_titles) or '未知'}\n"
+                    f"当前桌面可见窗口：{', '.join(open_win_titles) or '未知'}\n"
                     f"已访问页面轨迹（避免重复回头）：{visited_line}\n"
-                    f"此前已采集笔记：\n" + ("\n".join(observations[-10:]) if observations else "（刚开始巡检）")
+                    f"【无损结构化已查账本（已记录的SKU/模块请勿重复查看）】\n{ledger_text}\n"
+                    f"最近有效笔记：\n" + ("\n".join(observations[-8:]) if observations else "（刚开始巡检）")
                 )
                 # Use the user's selected main model (e.g. gpt-6.1-terra) for BOTH accuracy and speed on vision clicks
                 # (live A/B proved gpt-6.1-terra avg 9.5s/step & accurate clicks vs haiku 14.1s/step & missed breadcrumbs).
@@ -907,10 +978,37 @@ def run_quick_scan(
                 if next_goal:
                     current_goal = next_goal[:140]
 
-                if findings:
+                # Append lossless structured ledger entries (never dropped, prevents re-checking SKUs)
+                new_ledger_cnt = 0
+                raw_ledger = parsed.get("ledger_entries") or []
+                if isinstance(raw_ledger, list):
+                    for le in raw_ledger:
+                        s_le = str(le).strip()[:220]
+                        if s_le and s_le not in audit_ledger:
+                            audit_ledger.append(s_le)
+                            new_ledger_cnt += 1
+
+                # Filter pure navigation/menu-expand noise so observations stay crisp & token-lean
+                _nav_only_labels = {"订单", "商品", "财务", "数据", "营销", "合规", "首页", "知道了", "关闭", "下一步"}
+                is_pure_nav = (
+                    not new_ledger_cnt
+                    and (not findings.strip() or (target_label.strip() in _nav_only_labels and not any(ch.isdigit() for ch in findings)))
+                )
+                if findings and not is_pure_nav:
                     observations.append(f"[{page_name}] {findings}")
                 if page_name and (not visited_pages or visited_pages[-1] != page_name) and page_name not in visited_pages:
                     visited_pages.append(page_name)
+
+                # No-progress circuit breaker: 6 consecutive steps with same page, no new ledger, no tool read -> auto-finish
+                if page_name == last_page_seen and new_ledger_cnt == 0 and action not in ("query_doc", "read_latest_download", "calc_margin", "wait_human", "done"):
+                    no_progress_streak += 1
+                else:
+                    no_progress_streak = 0
+                last_page_seen = page_name
+                if no_progress_streak >= 6:
+                    observations.append(f"[无进展熔断] 连续 {no_progress_streak} 步停留在「{page_name}」且无新账本记录，自动收工转入大脑诊断")
+                    emit("连续多步无新进展，自动收工汇总...", step, total_steps)
+                    break
 
                 log_entry = {
                     "n": step, "page": page_name, "action": action,
@@ -1095,6 +1193,16 @@ def run_quick_scan(
                         _open_incognito_url(url)
                         _wait_for_screen_settle(min_wait=1.2, max_wait=5.0, stop_check=should_stop)
 
+                elif action == "read_latest_download":
+                    steps_log.append(log_entry)
+                    emit("解析最新下载的导出报表...", step, total_steps)
+                    dl_summary = _read_latest_download(started_ts, max_rows=40)
+                    observations.append(f"[本地导出报表解析]\n{dl_summary}")
+                    audit_ledger.append(f"导出报表: {dl_summary.splitlines()[0][:140]}")
+                    tool_streak += 1
+                    if tool_streak <= 4:
+                        reuse_last_capture = True
+
                 elif action == "query_doc":
                     dq = parsed.get("doc_query") or {}
                     dq["platform"] = platform
@@ -1167,31 +1275,38 @@ def run_quick_scan(
                 f"你现在是公司跨境电商资深操盘手大脑。请基于以下实时采集的【{platform} / {final_store_label}】巡检实况、"
                 f"店铺连续记忆（L1/L2/L3 议题推演本）、NAS 资料库查询结果、平台经济规则与团队共享经验库，做【连贯、锋利、可直接落地的操盘决策】，并输出严格 JSON：\n\n"
                 f"【店铺历史记忆（请呼应历史切片，不要失忆重想）】\n{memory_block}\n\n"
+                f"【本次无损结构化巡检账本（共 {len(audit_ledger)} 项）】\n" + ("\n".join(f"- {x}" for x in audit_ledger) or "（无）") + "\n\n"
                 f"【本次页面采集实况】\n" + ("\n".join(observations) or "（无新采集数据）") + "\n\n"
                 + (f"{rule_line}\n\n" if rule_line else "")
                 + f"【资料库目录（全工作表）】\n{catalog_text}\n\n"
                 + f"【动态检索命中的成本/库龄/规则数据】\n{json.dumps({'ai_queried': queried_docs_results[-10:], 'auto_sku_matches': auto_sku_hits, 'lingxing_3pl': lx_info, 'existing_open_tasks': ctx.get('open_tasks', [])[:10], 'recent_executed_tasks': recent_exec[:10]}, ensure_ascii=False)[:15000]}\n\n"
-                "【反废话与执行核验铁律（必须严格遵守）】\n"
+                "【反废话、说人话与执行核验铁律（必须严格遵守）】\n"
                 "1. 严禁输出「请人工导出查看 / 请核实后再决定 / 补齐流量漏斗」这类甩锅式空话任务！\n"
-                "2. 对已有在库成本和库存的重点/高库龄 SKU，必须直接算出保本基线，并给出明确的具体可执行方案（具体定价/活动名/换图/广告调整 + 回滚基线）。\n"
-                "3. 呼应 L3 进行中的议题（调价/换图/改文案/调广告通用）：不写死固定观察天数，每天评估今日切片趋势——提前达标就推进放量，明显恶化就按基线回滚并切下一轮方案，样本不足则追加今日切片继续观察；只有当议题目标达成并稳定、商品已清仓/永久下架、或策略正式放弃结案时，才将 status 标为 closed 终止该思维链。\n"
-                "4. 三档执行落地核验（对照 recent_executed_tasks 与后台实况）：\n"
+                "2. 【说人话与结论先行铁律】不死卡字数和句数，有价值的信息必须说透，但要像一线资深运营当面给同事派活——先说结论和动作，再附关键数字依据；彻底禁止官话、翻译腔、法务免责声明和代数公式推导（不要写「若…且…仅当…否则…」「尚不能据此归因」「在满足以下前提时」这类绕口套话）：\n"
+                "   - executive_summary：直白说清今天核心变化、最值得处理的重点和为什么（不限句数，只讲干货）；\n"
+                "   - title：直白点明「对哪个 SKU/模块 + 干什么」；\n"
+                "   - mechanism：按 `1. / 2. / 3.` 分条写清具体动作与数字，让人一眼看懂先干啥、后干啥（不要揉成一整坨长段）；\n"
+                "   - rule_redline：直白写清不能踩的坑和触发回滚的底线；\n"
+                "   - acceptance：直白写清怎么算达标、不达标怎么撤。\n"
+                "3. 对已有在库成本和库存的重点/高库龄 SKU，直接算出保本线，给具体定价/活动/换图/广告动作与回滚基线。\n"
+                "4. 呼应 L3 进行中的议题（调价/换图/改文案/调广告通用）：不写死固定观察天数，每天评估今日切片趋势——提前达标就推进放量，明显恶化就按基线回滚并切下一轮方案，样本不足则追加今日切片继续观察；只有当议题目标达成并稳定、商品已清仓/永久下架、或策略正式放弃结案时，才将 status 标为 closed 终止该思维链。\n"
+                "5. 三档执行落地核验（对照 recent_executed_tasks 与后台实况）：\n"
                 "   - 🟡 有理偏差（如原定$9→$8，实改$8.5且运营备注说明了合理原因）：采纳运营判断，直接把实际值与理由合并写进 L3 议题切片，后续按新约束推演，不重复催改原值；\n"
                 "   - 🟠 无说明偏差（原定$8，实改$8.5但运营未留理由）：如实记录并派一条轻核询确认是否刻意留余量，不武断指责；\n"
                 "   - 🔴 接单超期或声称已完成但后台仍为原值未动：直接高亮预警上报并要求立即落地。\n\n"
                 "严格输出 JSON 格式（不要输出多余解释）：\n"
                 "{\n"
                 '  "store_name": "如从实况识别出更准确的店铺名则填入，否则留空",\n'
-                '  "executive_summary": "3-5句核心操盘诊断（点明较上次快照的增量变化 + 活跃议题今日进展 + 下一步破局动作）",\n'
+                '  "executive_summary": "大白话核心诊断：今天关键变化 + 最该处理的重点与原因（不限句数，禁止官话套话）",\n'
                 '  "today_tasks": [\n'
                 "    {\n"
                 '      "priority": "P0|P1|P2",\n'
-                '      "title": "具体可执行的今日任务标题（不要与已有未完成任务重复）",\n'
-                '      "mechanism": "具体落地手段（含精准定价数字/折扣或活动名/广告调整项/成品标题文案，不可给空泛建议）",\n'
-                '      "rule_redline": "平台规则红线与回滚基线（改动前原值是什么、什么情况提前回滚）",\n'
-                '      "exec_window": "具体执行时间窗口与最长评估周期",\n'
-                '      "backend_path": "后台操作路径",\n'
-                '      "acceptance": "明确量化验收标准（达标怎么做 / 未达标怎么做）",\n'
+                '      "title": "直白动作标题（不要与已有未完成任务重复）",\n'
+                '      "mechanism": "1. 具体动作与数字\\n2. 具体动作与数字\\n3. ...（结论先行，分条清晰，禁止官话长段和公式推导）",\n'
+                '      "rule_redline": "大白话红线与回滚底线",\n'
+                '      "exec_window": "简短执行窗口",\n'
+                '      "backend_path": "简短后台路径",\n'
+                '      "acceptance": "大白话验收与止损线",\n'
                 '      "image_prompt": "如需更换高点击主图，写英文生图Prompt，否则留空字符串",\n'
                 '      "csv_deliverable": null 或 {"filename": "改价批量表.csv", "headers": ["SKU","现价","建议价"], "rows": [["SKU1","35","29.99"]]}\n'
                 "    }\n"

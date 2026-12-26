@@ -251,7 +251,7 @@ def get_settings():
 def save_settings(body: SettingsBody):
     data = body.model_dump(exclude_none=True)
     if "scan_max_steps" in data:
-        data["scan_max_steps"] = max(3, min(80, data["scan_max_steps"]))
+        data["scan_max_steps"] = max(3, min(500, data["scan_max_steps"]))
     if "scan_max_minutes" in data:
         data["scan_max_minutes"] = max(2, min(120, data["scan_max_minutes"]))
     for k, v in data.items():

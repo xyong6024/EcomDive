@@ -425,7 +425,7 @@
     <div class="card">
       <h2>🧩 巡检与协作规则</h2>
       <div class="form-row" style="align-items:flex-end;">
-        <div><label class="muted">单次巡检最大步数（3–80）</label><input id="st-steps" type="number" min="3" max="80" oninput="markSettingsDirty()" /></div>
+        <div><label class="muted">单次巡检最大步数（3–500，防死循环熔断上限）</label><input id="st-steps" type="number" min="3" max="500" oninput="markSettingsDirty()" /></div>
         <div><label class="muted">单次巡检最长分钟（2–120）</label><input id="st-mins" type="number" min="2" max="120" oninput="markSettingsDirty()" /></div>
         <div>
           <label class="muted">运营提炼的经验是否需要老板审核</label>
