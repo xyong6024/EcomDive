@@ -28,6 +28,12 @@
 | **知识进化** | 规则写死在代码里 | 不具备业务理解能力 | **硬/软双层经验库 + 动态成本表检索，越用越聪明** |
 
 ### 核心工程亮点
+- **⚡ Autonomous Live Short-Chain & Dual-Model Brain–Eye Engine（实时短思维链悬浮树 × 脑眼分离双模型架构）**：
+  - **严格脑眼分离（Slow Reasoning Brain × Sub-3s Fast Vision Eye）**：把重度策略规划与极速视觉操盘彻底解耦——旗舰推理大脑（`GPT / Gemini Pro`）独占任务树规划、关键节点复核、卡顿救援与最终诊断；极速视觉眼（如 `Doubao Seed` 自动关闭深度思考，`~2.6s/步`）专职极速定位与 **Batch 多步连招（单步连点 3–4 个可见控件）**，硬拦截视觉眼越权改树，单步提速 **2×–4×** 且杜绝重复分叉；
+  - **实时短思维链透视悬浮窗（`Ctrl+Alt+M`）**：原生无边框毛玻璃浮窗实时绘制本次巡检的动态执行分支、活跃节点流光与鼠标光标光晕，全程 `WS_EX_TRANSPARENT` 鼠标穿透零遮挡；
+  - **红圈预检视觉护盾（Pre-Click Red-Circle Visual Guard）**：任意疑似写入操作前自动对目标按钮局部放大画红圈、由视觉复核器二次裁决（精准放行本地「另存为导出」，零误触修改店铺数据）；
+  - **50ms 录屏隐身盾（Configurable Capture-Exclusion Shield）**：一键切换防截屏隐身模式——录屏演示时浮窗与实时短链全程可见，AI 视觉截屏前 **50ms 自动瞬时隐身**，确保录屏帅气呈现、AI 视野 100% 无遮挡；
+  - **<0.5s 毫秒级急停 + 后台无阻塞复盘**：全链路可中断 HTTP 管线 + 脱离式后台总评线程，随时急停秒断不超时；支持平台专属隔离 `platform_prompt`（如 Temu 多站点/区域隔离与免密授权规则，零跨平台污染）。
 - **🌌 360° Organic Neural CoT Graph（星际思维链神经网络 — 桌面独立悬浮窗 + 中控台双端同步）**：
   - **空心星环核心 × 广域外发光能量神经元**：告别死板的流程图方框与实心圆球——以中心空心深空「店铺星核」为原点，向 360° 自然辐射 **cubic-Bézier 光纤曲线**，每条活跃思维链自带 **双层发光（静态柔光晕染 + ~30fps 从根部向末梢循环流动的彗星光珠）**；
   - **动态紧迫度 Sizing & 跨议题突触**：节点随切片时间推进由小渐大，临期复盘（≤2 天 / 逾期）与回滚分支自动放大并亮起琥珀/玫红呼吸光环；共享 SKU/编号的议题自动生长虚线突触；回滚路径自然分叉出「已回滚废弃」虚线枝条；
@@ -54,6 +60,11 @@
 ---
 
 ## 📸 Interface Preview
+
+### Live Short-Chain & Dual-Model Brain–Eye Engine — 实时短思维链悬浮监控与红圈预检护盾
+<p align="left">
+  <img src="docs/screenshots/short_chain_live_showcase.jpg" alt="EcomDive Live Short-Chain Monitor & Brain-Eye Engine" width="900" />
+</p>
 
 ### 360° Organic Neural CoT Network — 星际思维链神经网络（桌面独立面板 & 中控台双端同步）
 <p align="left">

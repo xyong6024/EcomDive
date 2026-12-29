@@ -144,6 +144,7 @@ def call_chat_llm(
     image_b64: Optional[str] = None,
     model_type: str = "chat",
     custom_system_prompt: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> dict:
     cfg = get_model_config(model_db_id, model_type)
     if not cfg:
@@ -219,7 +220,7 @@ def call_chat_llm(
                     client = OpenAI(
                         api_key=cfg["api_key"],
                         base_url=bu or None,
-                        timeout=60.0,
+                        timeout=95.0,
                         max_retries=0,
                     )
                     oai_msgs = [{"role": "system", "content": system_prompt}]
@@ -233,7 +234,25 @@ def call_chat_llm(
                                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
                             ],
                         }
-                    resp = client.chat.completions.create(model=model_id, messages=oai_msgs)
+                    create_kw = {"model": model_id, "messages": oai_msgs}
+                    if reasoning_effort:
+                        re_val = str(reasoning_effort).strip().lower()
+                        is_doubao = ("doubao" in model_id.lower()) or ("volces.com" in bu.lower())
+                        if is_doubao and re_val in ("disabled", "off", "none", "minimal"):
+                            create_kw["extra_body"] = {"thinking": {"type": "disabled"}}
+                        elif re_val in ("disabled", "off", "none"):
+                            create_kw["extra_body"] = {"reasoning_effort": "low"}
+                        else:
+                            create_kw["extra_body"] = {"reasoning_effort": re_val}
+                    try:
+                        resp = client.chat.completions.create(**create_kw)
+                    except Exception as re_err:
+                        err_l = str(re_err).lower()
+                        if reasoning_effort and ("reasoning" in err_l or "thinking" in err_l or "extra" in err_l):
+                            create_kw.pop("extra_body", None)
+                            resp = client.chat.completions.create(**create_kw)
+                        else:
+                            raise
                     if isinstance(resp, str):
                         s = resp.strip()
                         if s.startswith("{"):

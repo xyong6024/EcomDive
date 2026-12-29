@@ -14,14 +14,18 @@ pyinstaller --noconfirm --onedir --windowed ^
   --add-data "config.template.json;." ^
   --add-data "..\..\physical_agent.py;." ^
   --hidden-import "hud_qt" ^
+  --hidden-import "cot_panel_qt" ^
   --hidden-import "orb_thread" ^
   --hidden-import "inspector_engine" ^
   --hidden-import "physical_agent" ^
+  --hidden-import "openpyxl" ^
   --hidden-import "PIL.Image" ^
+  --hidden-import "PIL.ImageChops" ^
   --hidden-import "PIL.ImageDraw" ^
   --hidden-import "PIL.ImageFilter" ^
   --hidden-import "PIL.ImageFont" ^
   --hidden-import "PIL.ImageGrab" ^
+  --hidden-import "PIL.ImageStat" ^
   --hidden-import "httpx" ^
   main.py
 echo.

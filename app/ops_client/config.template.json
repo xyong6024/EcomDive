@@ -3,5 +3,7 @@
   "access_code": "",
   "operator": "",
   "platform": "SHEIN",
+  "monitor_hotkey": "Ctrl+Alt+M",
+  "exclude_from_capture": true,
   "configured": false
 }

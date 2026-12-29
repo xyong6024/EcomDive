@@ -175,12 +175,21 @@ def init_db():
     _add_col("scan_runs", "added_reminders", "INTEGER DEFAULT 0")
     _add_col("scan_runs", "model_name", "TEXT DEFAULT ''")
     _add_col("scan_runs", "launch_mode", "TEXT DEFAULT ''")
-    _add_col("patrol_targets", "memory_json", "TEXT DEFAULT '{}'")
+    _add_col("scan_runs", "route_json", "TEXT DEFAULT '[]'")
+    _add_col("scan_runs", "short_chain_json", "TEXT DEFAULT '{}'")
     _add_col("platforms", "commission_rate", "REAL DEFAULT 0.08")
     _add_col("platforms", "subsidy_threshold", "REAL DEFAULT 0")
     _add_col("platforms", "subsidy_amount", "REAL DEFAULT 0")
     _add_col("platforms", "rule_note", "TEXT DEFAULT ''")
     _add_col("platforms", "login_url", "TEXT DEFAULT ''")
+    _add_col("platforms", "patrol_modules", "TEXT DEFAULT ''")
+    _add_col("platforms", "platform_prompt", "TEXT DEFAULT ''")
+    _add_col("platforms", "read_only", "INTEGER NOT NULL DEFAULT 1")
+    # Seed sensible default patrol modules for SHEIN only when blank (never overwrite user edits)
+    cur.execute(
+        "UPDATE platforms SET patrol_modules=? WHERE UPPER(code)='SHEIN' AND (patrol_modules IS NULL OR TRIM(patrol_modules)='')",
+        ("店铺流量,商品流量,活动,广告,前台关键词,竞品,履约,财务,合规,综合诊断",),
+    )
     _add_col("experiences", "status_note", "TEXT DEFAULT ''")
     _add_col("experiences", "exp_kind", "TEXT DEFAULT 'soft'")          # 'hard' (@经验 / 老板录入) | 'soft' (聊天自动提炼)
     _add_col("experiences", "scope", "TEXT DEFAULT 'company'")          # 'company' (全员共享) | 'personal' (仅本人)
@@ -210,6 +219,9 @@ def init_db():
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
     """)
+    _add_col("patrol_targets", "memory_json", "TEXT DEFAULT '{}'")
+    _add_col("patrol_targets", "temu_mode", "TEXT DEFAULT ''")
+    _add_col("patrol_targets", "temu_regions", "TEXT DEFAULT ''")
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_logs (
@@ -258,6 +270,18 @@ def init_db():
                 (rate, thr, amt, note, code),
             )
         cur.execute("INSERT INTO settings (key, value) VALUES ('platform_rules_seeded', '1')")
+
+    if not cur.execute("SELECT value FROM settings WHERE key='platform_prompt_seeded'").fetchone():
+        cur.execute(
+            "UPDATE platforms SET platform_prompt=? WHERE UPPER(code)='TEMU' AND COALESCE(platform_prompt, '')=''",
+            (
+                "区域配置限定经营数据的归属。允许通过全球管理页面查询所选区域的商品；"
+                "进入所选站点或「全球」公共商品/消息管理页弹出免密授权时（仅共享账号ID和店铺名称），"
+                "勾选协议并直接点击「确认授权并前往」（填 writes_data=false）；未选独立站点（如未选欧区时的欧区）授权弹窗直接关闭。"
+                "结合站点筛选条件和结果明细核实归属，未区分站点的汇总不可归入单一区域。",
+            ),
+        )
+        cur.execute("INSERT INTO settings (key, value) VALUES ('platform_prompt_seeded', '1')")
 
     # Clarify misleading default model names (chat = main brain; vision_fast = eyes)
     for old, new in [

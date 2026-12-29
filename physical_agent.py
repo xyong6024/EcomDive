@@ -234,7 +234,9 @@ def _send_unicode_char(ch: str):
 def physical_type(text: str, press_enter=False):
     for ch in text:
         check_failsafe()
-        _send_unicode_char(ch)
+        # SendInput accepts one UTF-16 code unit per keyboard event.
+        for unit in memoryview(ch.encode("utf-16le")).cast("H"):
+            _send_unicode_char(chr(unit))
         time.sleep(random.uniform(0.035, 0.095))
     if press_enter:
         time.sleep(random.uniform(0.1, 0.2))
@@ -264,8 +266,9 @@ def physical_hotkey(keys):
 
 
 def physical_paste(text: str, press_enter=False):
-    """Copy text to Windows clipboard and press Ctrl+V (reliable for URLs / accents / CJK)."""
-    subprocess.run(["clip"], input=text.encode("utf-16le"), check=True)
+    """Copy text to Windows clipboard (hidden, zero DOS window flash!) and press Ctrl+V."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(["clip"], input=text.encode("utf-16le"), check=True, creationflags=flags)
     time.sleep(0.08)
     physical_hotkey(["ctrl", "v"])
     if press_enter:

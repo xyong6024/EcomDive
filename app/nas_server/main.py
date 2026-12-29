@@ -12,7 +12,7 @@ import shutil
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import openpyxl
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -82,6 +82,7 @@ _TERMINAL_OPEN = [
     ("POST", r"^/api/scans$"),
     ("POST", r"^/api/scans/\d+/finish$"),
     ("POST", r"^/api/scans/\d+/frame$"),
+    ("POST", r"^/api/scans/\d+/route$"),
     ("GET|POST", r"^/api/targets$"),
     ("PATCH|DELETE", r"^/api/targets/\d+$"),
     ("POST", r"^/api/targets/\d+/memory$"),
@@ -274,6 +275,9 @@ class PlatformCreate(BaseModel):
     subsidy_amount: float = 0.0
     rule_note: str = ""
     login_url: str = ""
+    patrol_modules: str = ""
+    platform_prompt: str = ""
+    read_only: bool = True
 
 
 class PlatformPatch(BaseModel):
@@ -285,6 +289,9 @@ class PlatformPatch(BaseModel):
     subsidy_amount: Optional[float] = None
     rule_note: Optional[str] = None
     login_url: Optional[str] = None
+    patrol_modules: Optional[str] = None
+    platform_prompt: Optional[str] = None
+    read_only: Optional[bool] = None
 
 
 @app.get("/api/platforms")
@@ -304,8 +311,8 @@ def create_platform(p: PlatformCreate):
     conn = get_conn()
     try:
         conn.execute(
-            "INSERT INTO platforms (code, label, fulfillment_type, enabled, commission_rate, subsidy_threshold, subsidy_amount, rule_note, login_url) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
-            (code, (p.label or code).strip(), p.fulfillment_type, p.commission_rate, p.subsidy_threshold, p.subsidy_amount, p.rule_note, (p.login_url or "").strip()),
+            "INSERT INTO platforms (code, label, fulfillment_type, enabled, commission_rate, subsidy_threshold, subsidy_amount, rule_note, login_url, patrol_modules, platform_prompt, read_only) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (code, (p.label or code).strip(), p.fulfillment_type, p.commission_rate, p.subsidy_threshold, p.subsidy_amount, p.rule_note, (p.login_url or "").strip(), (p.patrol_modules or "").strip(), p.platform_prompt.strip(), p.read_only),
         )
         conn.commit()
     except Exception:
@@ -326,7 +333,7 @@ def patch_platform(pid: int, body: PlatformPatch):
         return new if new is not None else old
 
     conn.execute(
-        "UPDATE platforms SET label=?, fulfillment_type=?, enabled=?, commission_rate=?, subsidy_threshold=?, subsidy_amount=?, rule_note=?, login_url=? WHERE id=?",
+        "UPDATE platforms SET label=?, fulfillment_type=?, enabled=?, commission_rate=?, subsidy_threshold=?, subsidy_amount=?, rule_note=?, login_url=?, patrol_modules=?, platform_prompt=?, read_only=COALESCE(?, read_only) WHERE id=?",
         (
             _pick(body.label, row["label"]),
             _pick(body.fulfillment_type, row["fulfillment_type"]),
@@ -336,6 +343,9 @@ def patch_platform(pid: int, body: PlatformPatch):
             _pick(body.subsidy_amount, row["subsidy_amount"]),
             _pick(body.rule_note, row["rule_note"]),
             (_pick(body.login_url, row["login_url"]) or "").strip(),
+            (_pick(body.patrol_modules, row["patrol_modules"] if "patrol_modules" in row.keys() else "") or "").strip(),
+            (_pick(body.platform_prompt, row["platform_prompt"]) or "").strip(),
+            body.read_only,
             pid,
         ),
     )
@@ -913,6 +923,7 @@ class ChatRequest(BaseModel):
     image_b64: Optional[str] = None
     custom_system_prompt: Optional[str] = None
     distill_feedback: bool = True
+    reasoning_effort: Optional[str] = None
 
 
 @app.post("/api/llm/chat")
@@ -925,6 +936,7 @@ def proxy_chat(req: ChatRequest):
         req.image_b64,
         model_type=req.model_type,
         custom_system_prompt=req.custom_system_prompt,
+        reasoning_effort=req.reasoning_effort,
     )
     distilled = None
     if req.distill_feedback and req.messages:
@@ -942,8 +954,11 @@ def inspection_context(platform: str = "SHEIN", operator: str = "", target_id: O
     mem = {}
     if target_id:
         conn = get_conn()
-        row = conn.execute("SELECT memory_json FROM patrol_targets WHERE id=?", (int(target_id),)).fetchone()
+        row = conn.execute("SELECT memory_json, temu_mode, temu_regions FROM patrol_targets WHERE id=?", (int(target_id),)).fetchone()
         conn.close()
+        if row and platform.upper() == "TEMU":
+            ctx["temu_mode"] = row["temu_mode"] or ""
+            ctx["temu_regions"] = list(filter(None, (row["temu_regions"] or "").split(",")))
         if row and row["memory_json"]:
             try:
                 mem = json.loads(row["memory_json"]) or {}
@@ -1298,6 +1313,29 @@ def save_scan_frame(sid: int, req: ScanFrameReq):
         return {"ok": False, "error": str(e)}
 
 
+class ScanRouteReq(BaseModel):
+    route: List[dict] = []
+    short_chain: Optional[dict] = None
+
+
+@app.post("/api/scans/{sid}/route")
+def save_scan_route(sid: int, req: ScanRouteReq):
+    """Incrementally cache daily inspection route draft nodes (working scratchpad, NOT global CoT)."""
+    try:
+        payload = json.dumps(req.route[-500:], ensure_ascii=False)
+        state = json.dumps(req.short_chain, ensure_ascii=False) if req.short_chain is not None else None
+        conn = get_conn()
+        conn.execute(
+            "UPDATE scan_runs SET route_json=?, short_chain_json=COALESCE(?, short_chain_json) WHERE id=?",
+            (payload, state, sid),
+        )
+        conn.commit()
+        conn.close()
+        return {"ok": True, "count": len(req.route)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 @app.delete("/api/scans/{sid}")
 def scan_delete(sid: int):
     conn = get_conn()
@@ -1340,6 +1378,10 @@ def scan_detail(sid: int):
         d["steps"] = json.loads(d.pop("steps_json", "[]") or "[]")
     except Exception:
         d["steps"] = []
+    try:
+        d["short_chain"] = json.loads(d.pop("short_chain_json", "{}") or "{}")
+    except Exception:
+        d["short_chain"] = {}
     return d
 
 
@@ -1475,6 +1517,7 @@ def preview_doc(did: int, sheet: Optional[str] = None, limit: int = 40):
 
 
 class DocQueryReq(BaseModel):
+    preload: bool = False
     doc_id: Optional[int] = None
     platform: str = "ALL"
     category: Optional[str] = None
@@ -1491,6 +1534,8 @@ class DocQueryReq(BaseModel):
 @app.post("/api/docs/query")
 def api_query_docs(req: DocQueryReq):
     """Dynamic multi-sheet query/filter API so AI decides what rows, SKUs, or aging conditions to pull."""
+    if req.preload and not req.doc_id:
+        raise HTTPException(400, "请指定需要加载的资料")
     conn = get_conn()
     if req.doc_id:
         rows = conn.execute("SELECT * FROM knowledge_docs WHERE id=? AND enabled=1", (req.doc_id,)).fetchall()
@@ -1508,8 +1553,13 @@ def api_query_docs(req: DocQueryReq):
         except Exception:
             plats = ["ALL"]
         up = {str(p).upper() for p in plats}
-        if not req.doc_id and req.platform.upper() != "ALL" and "ALL" not in up and req.platform.upper() not in up:
+        if (req.preload or not req.doc_id) and req.platform.upper() != "ALL" and "ALL" not in up and req.platform.upper() not in up:
             continue
+        if req.preload:
+            try:
+                return query_doc_data(d, preload=True)
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
         qr = query_doc_data(
             d, sheet=req.sheet, keyword=req.keyword, column=req.column,
             min_val=req.min_val, max_val=req.max_val, sort_by=req.sort_by,
@@ -1517,6 +1567,8 @@ def api_query_docs(req: DocQueryReq):
         )
         if qr.get("ok") and (qr.get("total_matches", 0) > 0 or qr.get("text") or req.doc_id):
             results.append(qr)
+    if req.preload:
+        return {"ok": False, "error": "资料已停用或不适用于当前平台"}
     return {"ok": True, "results": results}
 
 
@@ -1727,6 +1779,16 @@ def boss_summary(date_range: str = "all"):
 
 
 # ── Patrol Targets (Stores & per-store launch environments; local plan opt-in) ──
+TemuMode = Literal["", "全托管", "半托管"]
+TemuRegion = Literal["全球", "欧区", "美区"]
+
+
+def _target_dict(row):
+    target = dict(row)
+    target["temu_regions"] = list(filter(None, (target.get("temu_regions") or "").split(",")))
+    return target
+
+
 class PatrolTargetCreate(BaseModel):
     device_id: str = ""
     operator: str = ""
@@ -1739,6 +1801,8 @@ class PatrolTargetCreate(BaseModel):
     vps_tool: str = "mstsc"
     vps_target: str = ""
     in_plan: int = 1
+    temu_mode: TemuMode = ""
+    temu_regions: List[TemuRegion] = []
 
 
 class PatrolTargetPatch(BaseModel):
@@ -1751,6 +1815,8 @@ class PatrolTargetPatch(BaseModel):
     vps_tool: Optional[str] = None
     vps_target: Optional[str] = None
     in_plan: Optional[int] = None
+    temu_mode: Optional[TemuMode] = None
+    temu_regions: Optional[List[TemuRegion]] = None
 
 
 @app.get("/api/targets")
@@ -1767,7 +1833,7 @@ def list_targets(device_id: Optional[str] = None, operator: Optional[str] = None
     sql += " ORDER BY sort_order ASC, id ASC"
     rows = conn.execute(sql, params).fetchall()
     conn.close()
-    return {"targets": [dict(r) for r in rows]}
+    return {"targets": [_target_dict(r) for r in rows]}
 
 
 @app.post("/api/targets")
@@ -1781,20 +1847,22 @@ def create_target(body: PatrolTargetCreate):
     cur = conn.cursor()
     cur.execute(
         """INSERT INTO patrol_targets
-           (device_id, operator, name, platform, launch_mode, incognito, custom_url, ziniao_keyword, vps_tool, vps_target, in_plan)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           (device_id, operator, name, platform, launch_mode, incognito, custom_url, ziniao_keyword, vps_tool, vps_target, in_plan, temu_mode, temu_regions)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             body.device_id.strip(), body.operator.strip(), name, plat, mode,
             1 if body.incognito else 0, (body.custom_url or "").strip(),
             (body.ziniao_keyword or "").strip(), (body.vps_tool or "mstsc").strip(),
             (body.vps_target or "").strip(), 1 if body.in_plan else 0,
+            body.temu_mode if plat.upper() == "TEMU" else "",
+            ",".join(dict.fromkeys(body.temu_regions)) if plat.upper() == "TEMU" else "",
         ),
     )
     tid = cur.lastrowid
     row = conn.execute("SELECT * FROM patrol_targets WHERE id=?", (tid,)).fetchone()
     conn.commit()
     conn.close()
-    return {"ok": True, "target": dict(row)}
+    return {"ok": True, "target": _target_dict(row)}
 
 
 @app.patch("/api/targets/{tid}")
@@ -1808,17 +1876,20 @@ def patch_target(tid: int, body: PatrolTargetPatch):
     def _p(new, old):
         return new if new is not None else old
 
+    plat = (_p(body.platform, row["platform"]) or "").strip()
+    regions = row["temu_regions"] if body.temu_regions is None else ",".join(dict.fromkeys(body.temu_regions))
     mode = _p(body.launch_mode, row["launch_mode"])
     if mode not in ("browser", "ziniao", "vps"):
         mode = "browser"
     conn.execute(
         """UPDATE patrol_targets
            SET name=?, platform=?, launch_mode=?, incognito=?, custom_url=?,
-               ziniao_keyword=?, vps_tool=?, vps_target=?, in_plan=?, updated_at=CURRENT_TIMESTAMP
+               ziniao_keyword=?, vps_tool=?, vps_target=?, in_plan=?,
+               temu_mode=?, temu_regions=?, updated_at=CURRENT_TIMESTAMP
            WHERE id=?""",
         (
             (_p(body.name, row["name"]) or "").strip(),
-            (_p(body.platform, row["platform"]) or "").strip(),
+            plat,
             mode,
             1 if _p(body.incognito, row["incognito"]) else 0,
             (_p(body.custom_url, row["custom_url"]) or "").strip(),
@@ -1826,13 +1897,15 @@ def patch_target(tid: int, body: PatrolTargetPatch):
             (_p(body.vps_tool, row["vps_tool"]) or "mstsc").strip(),
             (_p(body.vps_target, row["vps_target"]) or "").strip(),
             1 if _p(body.in_plan, row["in_plan"]) else 0,
+            _p(body.temu_mode, row["temu_mode"]) if plat.upper() == "TEMU" else "",
+            regions if plat.upper() == "TEMU" else "",
             tid,
         ),
     )
     updated = conn.execute("SELECT * FROM patrol_targets WHERE id=?", (tid,)).fetchone()
     conn.commit()
     conn.close()
-    return {"ok": True, "target": dict(updated)}
+    return {"ok": True, "target": _target_dict(updated)}
 
 
 class TargetMemoryUpdate(BaseModel):
@@ -1847,7 +1920,7 @@ def update_target_memory(tid: int, body: TargetMemoryUpdate):
     if not row:
         conn.close()
         raise HTTPException(404, "Target not found")
-    mem_str = json.dumps(body.memory or {}, ensure_ascii=False)[:40000]
+    mem_str = json.dumps(body.memory or {}, ensure_ascii=False)
     conn.execute(
         "UPDATE patrol_targets SET memory_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (mem_str, tid),

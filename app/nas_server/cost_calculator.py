@@ -11,6 +11,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -108,6 +109,12 @@ def _read_pdf_text(fp: Path, max_chars: int = 8000) -> str:
 
 
 def read_doc_text(fp: Path, max_chars: int = 6000) -> str:
+    stat = fp.stat()
+    return _cached_doc_text(fp, max_chars, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=64)
+def _cached_doc_text(fp: Path, max_chars: int, mtime_ns: int, size: int) -> str:
     ext = fp.suffix.lower()
     if ext in _TEXT_EXTS:
         return fp.read_text(encoding="utf-8", errors="ignore")[:max_chars]
@@ -118,7 +125,19 @@ def read_doc_text(fp: Path, max_chars: int = 6000) -> str:
     return ""
 
 
-def _read_sheet_table(fp: Path, sheet_name: Optional[str] = None, max_rows: int = 5000) -> Dict[str, Any]:
+@lru_cache(maxsize=32)
+def _sheet_names(fp: Path, version: tuple) -> list:
+    if fp.suffix.lower() == ".csv":
+        return ["CSV"]
+    wb = openpyxl.load_workbook(fp, data_only=True, read_only=True)
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
+@lru_cache(maxsize=32)
+def _read_sheet_table(fp: Path, version: tuple, sheet_name: Optional[str] = None, max_rows: int = 5000) -> Dict[str, Any]:
     """Read a single Excel sheet or CSV into {sheet, headers, rows_dicts, total_rows}."""
     ext = fp.suffix.lower()
     raw_rows: List[tuple] = []
@@ -193,7 +212,8 @@ def get_doc_schema(fp: Path) -> Dict[str, Any]:
         return {"kind": "missing", "sheets": [], "total_rows": 0}
     ext = fp.suffix.lower()
     if ext == ".csv":
-        tbl = _read_sheet_table(fp, max_rows=3000)
+        stat = fp.stat()
+        tbl = _read_sheet_table(fp, (stat.st_mtime_ns, stat.st_size), max_rows=3000)
         return {
             "kind": "table",
             "total_rows": tbl["total_rows"],
@@ -278,6 +298,7 @@ def query_doc_data(
     sort_by: str = "",
     desc: bool = False,
     limit: int = 40,
+    preload: bool = False,
 ) -> Dict[str, Any]:
     """Dynamically search/filter/sort ANY uploaded Excel/CSV (all sheets) or text doc."""
     fp = Path(doc["file_path"])
@@ -287,6 +308,8 @@ def query_doc_data(
     ext = fp.suffix.lower()
     if ext not in _TABLE_EXTS:
         txt = read_doc_text(fp, max_chars=6000)
+        if preload:
+            return {"ok": True, "preloaded": doc["id"]}
         if keyword:
             keys = [k.strip().lower() for k in re.split(r"[,，;\s]+", keyword) if k.strip()]
             hit_lines = [ln for ln in txt.splitlines() if any(k in ln.lower() for k in keys)]
@@ -294,17 +317,18 @@ def query_doc_data(
         return {"ok": True, "filename": doc["filename"], "kind": "text", "text": txt[:4000]}
 
     keys = [k.strip().lower() for k in re.split(r"[,，;|\s]+", keyword or "") if k.strip()]
-    if ext == ".csv":
-        sheets_to_scan = ["CSV"]
-    else:
-        wb = openpyxl.load_workbook(fp, data_only=True, read_only=True)
-        all_names = list(wb.sheetnames)
-        wb.close()
-        sheets_to_scan = [sheet] if (sheet and sheet in all_names) else all_names[:12]
+    stat = fp.stat()
+    version = (stat.st_mtime_ns, stat.st_size)
+    all_names = _sheet_names(fp, version)
+    if preload:
+        for sn in all_names[:20]:
+            _read_sheet_table(fp, version, sn)
+        return {"ok": True, "preloaded": doc["id"]}
+    sheets_to_scan = [sheet] if (sheet and sheet in all_names) else all_names[:12]
 
     matches: List[Dict[str, Any]] = []
     for sn in sheets_to_scan:
-        tbl = _read_sheet_table(fp, sheet_name=sn, max_rows=5000)
+        tbl = _read_sheet_table(fp, version, sn)
         if not tbl["headers"]:
             continue
         for row in tbl["rows"]:
@@ -400,21 +424,24 @@ def parse_latest_price_sheet(platform: str = "ALL") -> Dict[str, Any]:
 
 
 def get_platform_rule(platform: str) -> Dict[str, Any]:
-    """Editable platform economics rule (commission + shipping subsidy + login_url), maintained by the boss in Settings."""
+    """Editable platform economics rule (commission + shipping subsidy + login_url + patrol_modules), maintained by the boss in Settings."""
     conn = get_conn()
     row = conn.execute(
-        "SELECT commission_rate, subsidy_threshold, subsidy_amount, rule_note, COALESCE(login_url, '') AS login_url FROM platforms WHERE UPPER(code)=UPPER(?)",
+        "SELECT commission_rate, subsidy_threshold, subsidy_amount, rule_note, COALESCE(login_url, '') AS login_url, COALESCE(patrol_modules, '') AS patrol_modules, platform_prompt, read_only FROM platforms WHERE UPPER(code)=UPPER(?)",
         (platform,),
     ).fetchone()
     conn.close()
     if not row:
-        return {"commission_rate": 0.08, "subsidy_threshold": 0.0, "subsidy_amount": 0.0, "rule_note": "", "login_url": ""}
+        return {"commission_rate": 0.08, "subsidy_threshold": 0.0, "subsidy_amount": 0.0, "rule_note": "", "login_url": "", "patrol_modules": "", "platform_prompt": "", "read_only": True}
     return {
         "commission_rate": float(row["commission_rate"] or 0.0),
         "subsidy_threshold": float(row["subsidy_threshold"] or 0.0),
         "subsidy_amount": float(row["subsidy_amount"] or 0.0),
         "rule_note": row["rule_note"] or "",
         "login_url": (row["login_url"] or "").strip(),
+        "patrol_modules": (row["patrol_modules"] or "").strip(),
+        "platform_prompt": (row["platform_prompt"] or "").strip(),
+        "read_only": row["read_only"] != 0,
     }
 
 

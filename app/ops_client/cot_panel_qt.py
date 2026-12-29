@@ -47,8 +47,8 @@ from PyQt6.QtWidgets import (
 )
 
 
-def _exclude_from_capture(widget) -> bool:
-    """WDA_EXCLUDEFROMCAPTURE (0x11): visible to humans, invisible to inspection screenshots."""
+def _exclude_from_capture(widget, exclude: bool = True) -> bool:
+    """Toggle WDA_EXCLUDEFROMCAPTURE (0x11) vs WDA_NONE (0x00) for screen recording compatibility."""
     try:
         hwnd = int(widget.winId())
         if not hwnd:
@@ -56,7 +56,7 @@ def _exclude_from_capture(widget) -> bool:
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         u.SetWindowDisplayAffinity.restype = ctypes.c_bool
-        return bool(u.SetWindowDisplayAffinity(hwnd, 0x00000011))
+        return bool(u.SetWindowDisplayAffinity(hwnd, 0x00000011 if exclude else 0x00000000))
     except Exception:
         return False
 
@@ -715,7 +715,14 @@ class _NeuralCanvas(QWidget):
                 p.drawText(QRectF(x - r, y - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, "×")
 
             # Clean refined typography & airy translucent pill labels
-            if nd["is_last"]:
+            if nd.get("live_label"):
+                p.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Medium))
+                p.setPen(QColor(nd["label_color"]))
+                p.drawText(nd["label_rect"], Qt.AlignmentFlag.AlignVCenter | nd["align"],
+                           p.fontMetrics().elidedText(nd["live_label"], Qt.TextElideMode.ElideRight, 194))
+            elif nd.get("live"):
+                continue
+            elif nd["is_last"]:
                 subj = str(nd["case"].get("subject") or "未命名议题")
                 short_s = subj if len(subj) <= 16 else (subj[:15] + "…")
                 f_lbl = QFont("Microsoft YaHei UI", 9, QFont.Weight.Medium)
@@ -821,7 +828,7 @@ class _NeuralCanvas(QWidget):
             p.setFont(QFont("Segoe UI", 7))
             p.drawText(QRectF(-self._core_r + 8, 17, self._core_r * 2 - 16, 14), Qt.AlignmentFlag.AlignCenter, plat_name)
 
-        if not self._chains:
+        if not self._chains and not (self._target or {}).get("live"):
             p.setPen(QColor(124, 150, 170))
             p.setFont(QFont("Microsoft YaHei UI", 10))
             msg = "当前筛选下暂无思维链议题（跑一轮巡检会自动生长神经元）" if self._target else "请先添加店铺并完成一次巡检"
@@ -837,7 +844,7 @@ class NeuralCotWindow(QWidget):
     _mem_saved = pyqtSignal(int, str, bool, str)
     _targets_fetched = pyqtSignal(list)
 
-    def __init__(self, nas_url: str, headers_fn, device_id: str, targets: list, active_target_id=None, on_targets_updated=None, parent=None):
+    def __init__(self, nas_url: str, headers_fn, device_id: str, targets: list, active_target_id=None, on_targets_updated=None, exclude_from_capture: bool = True, parent=None):
         super().__init__(parent)
         self.nas_url = (nas_url or "").rstrip("/")
         self._headers_fn = headers_fn
@@ -845,6 +852,7 @@ class NeuralCotWindow(QWidget):
         self._targets = list(targets or [])
         self._on_targets_updated = on_targets_updated
         self._active_target_id = active_target_id
+        self._exclude_from_capture = bool(exclude_from_capture)
         self._filter = "all"
         self._selected_node = None
         self._win_drag_offset = None
@@ -864,7 +872,11 @@ class NeuralCotWindow(QWidget):
 
         self._build_ui()
         self._populate_stores(prefer_id=active_target_id)
-        _exclude_from_capture(self)
+        _exclude_from_capture(self, self._exclude_from_capture)
+
+    def set_capture_excluded(self, exclude: bool):
+        self._exclude_from_capture = bool(exclude)
+        _exclude_from_capture(self, self._exclude_from_capture)
 
     def show_panel(self, targets: list = None, active_target_id=None, nas_url: str = None):
         if nas_url:
@@ -1385,3 +1397,137 @@ class NeuralCotWindow(QWidget):
             self.ins_toast.setText(msg)
             self.ins_toast.show()
             self._place_overlays()
+
+
+class LiveShortChainWindow(QWidget):
+    """Local read-only monitor. The HUD pushes one snapshot per model reply."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("StoreCopilot · 巡店短链")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        geo = self.screen().availableGeometry()
+        self.setFixedSize(min(1060, geo.width() - 24), min(680, geo.height() - 24))
+        self.move(geo.center() - self.rect().center())
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(0)
+        self.header = QLabel()
+        self.canvas = _NeuralCanvas(self)
+        self.current = QLabel()
+        self.detail = QLabel()
+        for label, color, size in ((self.header, "#dbeafe", 14), (self.current, "#67e8f9", 16),
+                                   (self.detail, "#cbd5e1", 13)):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setStyleSheet(f"color:{color}; font-size:{size}px; padding:0 18px;")
+        self.header.setFixedHeight(44)
+        self.current.setFixedHeight(36)
+        self.detail.setFixedHeight(38)
+        layout.addWidget(self.header)
+        layout.addWidget(self.canvas, 1)
+        layout.addWidget(self.current)
+        layout.addWidget(self.detail)
+        layout.activate()
+
+    def paintEvent(self, event):
+        NeuralCotWindow.paintEvent(self, event)
+
+    def hideEvent(self, event):
+        self.canvas.stop_anim()
+        super().hideEvent(event)
+
+    def set_state(self, state):
+        chains = state.get("chains", [])
+        path = state.get("active_path", [])
+        store = state.get("store_name") or "识别店铺中"
+        platform = state.get("platform", "")
+        done = sum(c["status"] == "completed" for c in chains)
+        blocked = sum(n["status"] == "blocked" for c in chains for n in c["nodes"])
+        cancelled = sum(c["status"] == "cancelled" for c in chains)
+        self.header.setText(
+            f"巡店短链     {platform}  ·  {store}          共 {len(chains)} 条     已完成 {done} 条     已取消 {cancelled} 条     受限节点 {blocked} 个"
+            f"          第 {state.get('step', 0)} 步"
+        )
+        canvas = self.canvas
+        canvas._target = {"live": True, "name": store, "platform": platform}
+        canvas._nodes.clear()
+        canvas._chains.clear()
+        canvas.set_selected("")
+        row_count = max(1, (len(chains) + 1) // 2)
+        pitch = max(32, min(130, 425 / row_count))
+        canvas._zoom = min(1.0, canvas.width() / 1000, canvas.height() / max(460, pitch * row_count + 30))
+        current_text = "正在确认卖家后台"
+        detail = ""
+        if state.get("ready"):
+            current_text = "正在重新评估巡店计划" if chains else "正在根据现场和长期议题制定巡店计划"
+            if state.get("status") == "summarizing":
+                current_text = "正在汇总巡检结果"
+        colors = {"active": "#5ee9ff", "waiting": "#60a5fa", "pending": "#879bb4",
+                  "completed": "#34d399", "blocked": "#fbbf24", "cancelled": "#606779"}
+        for index, chain in enumerate(chains):
+            side = -1 if index % 2 == 0 else 1
+            y = (index // 2 - (row_count - 1) / 2) * pitch
+            nodes = chain["nodes"]
+            # Parent links determine the fan-out. A resumed parent keeps its original position.
+            children = {n["id"]: [] for n in nodes}
+            depth = {"": 0}
+            for node in nodes:
+                depth[node["id"]] = depth[node["parent_id"]] + 1
+                if node["parent_id"]:
+                    children[node["parent_id"]].append(node["id"])
+            leaves = [key for key, group in children.items() if not group]
+            offsets = {key: (i - (len(leaves) - 1) / 2) * pitch * 0.82 / len(leaves)
+                       for i, key in enumerate(leaves)}
+            for key in reversed(children):
+                if children[key]:
+                    offsets[key] = sum(offsets[k] for k in children[key]) / len(children[key])
+            positions = {"": (0, 0)}
+            meta = _status_meta("tracking")
+            color = colors.get(chain.get("status"), "#5ee9ff")
+            prefix = "暂停 " if chain.get("resume_path") else ""
+            if chain.get("status") == "cancelled":
+                prefix = "已取消 "
+            meta.update(active=chain.get("status") == "active", c1=color)
+            segments = []
+            levels = max(depth.values())
+            spacing = min(64, 152 / max(1, levels - 1))
+            start_x = 254 - spacing * (levels - 1)
+            for node in nodes:
+                key = node["id"]
+                x = side * (start_x + spacing * (depth[key] - 1))
+                ny = y + offsets[key]
+                positions[key] = (x, ny)
+                px, py = positions[node["parent_id"]]
+                segments.append({"path": _build_cubic_path(px, py, x, ny, 0.06, index),
+                                 "phase_off": 0.12 * index, "is_last": not children[key], "s": 0})
+                selected = bool(path and key == path[-1])
+                if selected:
+                    canvas.set_selected(f"{index}:{key}")
+                    trail = " → ".join(path)
+                    current_text = f"第 {chain['id']} 条   ·   节点 {trail}     {chain['title']}"
+                    if node["parent_id"]:
+                        current_text += "   ›   " + node["title"]
+                    detail = node.get("next") or node.get("goal") or node["title"]
+                    if node["evidence"]:
+                        detail += "     ·     " + node["evidence"][-1]
+                canvas._nodes.append({
+                    "key": f"{index}:{key}", "chain_idx": index, "x": x, "y": ny,
+                    "r": 11 if selected else 6, "meta": meta, "is_last": selected,
+                    "is_urgent": False, "live": True, "fill_color": colors.get(node.get("status"), "#5ee9ff"),
+                    "live_label": f"{chain['id']}  {prefix}{chain['title']}" if not node["parent_id"] else "",
+                    "label_color": color,
+                    "label_rect": QRectF(278 if side > 0 else -474, y - 14, 196, 28),
+                    "align": Qt.AlignmentFlag.AlignLeft if side > 0 else Qt.AlignmentFlag.AlignRight,
+                })
+            canvas._chains.append({"idx": index, "meta": meta, "tip_color": color, "segs": segments,
+                                   "rollback_branch": None, "is_urgent": False})
+        for label, text in ((self.current, current_text), (self.detail, detail)):
+            label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, self.width() - 70))
+        canvas.update()

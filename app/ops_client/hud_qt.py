@@ -62,6 +62,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QRadialGradient,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -77,6 +78,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -86,7 +88,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from cot_panel_qt import NeuralCotWindow
+from cot_panel_qt import LiveShortChainWindow, NeuralCotWindow
 from inspector_engine import run_quick_scan
 from orb_thread import TransparentOrbThread, render_orb_rgba
 
@@ -155,6 +157,12 @@ def load_config():
     if not cfg.get("stop_hotkey"):
         cfg["stop_hotkey"] = "Ctrl+Alt+S"
         changed = True
+    if not cfg.get("monitor_hotkey"):
+        cfg["monitor_hotkey"] = "Ctrl+Alt+M"
+        changed = True
+    if "exclude_from_capture" not in cfg:
+        cfg["exclude_from_capture"] = True
+        changed = True
     if "prefer_incognito" not in cfg:
         cfg["prefer_incognito"] = False
         changed = True
@@ -218,7 +226,9 @@ class GlobalHotkeyThread:
        so AI's own SendInput(Esc) popup-closer NEVER triggers emergency stop, and never conflicts with any app!).
     """
 
-    def __init__(self, on_fire, on_esc=None):
+    def __init__(self, on_fire, on_esc=None, on_monitor=None):
+        self._on_monitor = on_monitor
+        self.monitor_ok = False
         self._on_fire = on_fire
         self._on_esc = on_esc or on_fire
         self._tid = 0
@@ -226,7 +236,7 @@ class GlobalHotkeyThread:
         self._spec = ""
         self._registered = False
 
-    def start(self, spec: str) -> bool:
+    def start(self, spec: str, monitor_spec: str = "") -> bool:
         self.stop()
         parsed = parse_hotkey_spec(spec)
         ready = threading.Event()
@@ -261,6 +271,9 @@ class GlobalHotkeyThread:
                 ok = bool(u32.RegisterHotKey(None, 1, mods, vk))
             ok_box[0] = ok
             self._registered = ok
+            monitor = parse_hotkey_spec(monitor_spec)
+            self.monitor_ok = bool(self._on_monitor and monitor and monitor[1] != 0x1B
+                                   and monitor != parsed and u32.RegisterHotKey(None, 2, *monitor))
 
             # Universal hardcoded physical-Esc hook (always active, zero hotkey conflicts!)
             HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
@@ -283,7 +296,12 @@ class GlobalHotkeyThread:
             msg = wintypes.MSG()
             try:
                 while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if msg.message == 0x0312 and msg.wParam == 1:  # WM_HOTKEY
+                    if msg.message == 0x0312 and msg.wParam == 2 and self.monitor_ok:
+                        try:
+                            self._on_monitor()
+                        except Exception:
+                            pass
+                    elif msg.message == 0x0312 and msg.wParam == 1:  # WM_HOTKEY
                         try:
                             self._on_fire()
                         except Exception:
@@ -291,6 +309,9 @@ class GlobalHotkeyThread:
             finally:
                 if hhook:
                     u32.UnhookWindowsHookEx(hhook)
+                if self.monitor_ok:
+                    u32.UnregisterHotKey(None, 2)
+                    self.monitor_ok = False
                 if ok:
                     u32.UnregisterHotKey(None, 1)
                 self._registered = False
@@ -628,8 +649,8 @@ QFrame#expNote {
 """
 
 
-def _exclude_from_capture(widget_or_hwnd) -> bool:
-    """Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE (0x11): visible to human eyes, 100% invisible to screenshots!"""
+def _exclude_from_capture(widget_or_hwnd, exclude: bool = True) -> bool:
+    """Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE (0x11) vs WDA_NONE (0x00) for screen recording."""
     try:
         hwnd = int(widget_or_hwnd.winId()) if hasattr(widget_or_hwnd, "winId") else int(widget_or_hwnd)
         if not hwnd:
@@ -637,7 +658,7 @@ def _exclude_from_capture(widget_or_hwnd) -> bool:
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         u.SetWindowDisplayAffinity.restype = ctypes.c_bool
-        return bool(u.SetWindowDisplayAffinity(hwnd, 0x00000011))
+        return bool(u.SetWindowDisplayAffinity(hwnd, 0x00000011 if exclude else 0x00000000))
     except Exception:
         return False
 
@@ -658,6 +679,63 @@ def _apply_click_through(widget) -> None:
         set_fn(ctypes.c_void_p(hwnd), GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT)
     except Exception:
         pass
+
+
+class ScanCursorGlow(QWidget):
+    """Highlight the live pointer hotspot without intercepting clicks or changing the system cursor."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("StoreCopilot Cursor")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(81, 81)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._follow_cursor)
+
+    def start(self, exclude_from_capture: bool = True):
+        _apply_click_through(self)
+        if exclude_from_capture:
+            if not _exclude_from_capture(self, True):
+                return
+        else:
+            _exclude_from_capture(self, False)
+        self._follow_cursor()
+        self.show()
+        self._timer.start(16)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _follow_cursor(self):
+        pos = QCursor.pos() - self.rect().center()
+        if self.pos() != pos:
+            self.move(pos)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QRectF(self.rect()).center()
+        glow = QRadialGradient(center, 40)
+        glow.setColorAt(0, QColor(0, 128, 255, 0))
+        glow.setColorAt(0.35, QColor(0, 128, 255, 45))
+        glow.setColorAt(0.55, QColor(0, 108, 255, 165))
+        glow.setColorAt(0.75, QColor(0, 151, 255, 68))
+        glow.setColorAt(1, QColor(0, 151, 255, 0))
+        painter.fillRect(self.rect(), glow)
+        painter.setPen(QPen(QColor("#0065ff"), 3))
+        painter.drawEllipse(center, 22, 22)
+        painter.setPen(QPen(QColor("#80eeff"), 1.5))
+        painter.drawEllipse(center, 20, 20)
 
 
 class MiniScanPill(QWidget):
@@ -705,14 +783,26 @@ class MiniScanPill(QWidget):
         self.dot = QLabel("●")
         self.dot.setStyleSheet("color:#38d2ee; font-size:10px; border:none; background:transparent;")
         hl.addWidget(self.dot)
-        self.lbl = QLabel("正在启动只读巡检...")
+        self.lbl = QLabel("正在启动巡检...")
         self.lbl.setStyleSheet("color:#d9f3fc; font-size:11.5px; font-weight:600; border:none; background:transparent;")
         hl.addWidget(self.lbl, 1)
+        self.load_bar = QProgressBar()
+        self.load_bar.setFixedSize(72, 6)
+        self.load_bar.setTextVisible(False)
+        self.load_bar.setStyleSheet(
+            "QProgressBar { background:#314457; border:none; border-radius:3px; }"
+            "QProgressBar::chunk { background:#38d2ee; border-radius:3px; }"
+        )
+        self.load_bar.hide()
+        hl.addWidget(self.load_bar)
         self.stop_b = QLabel("Ctrl+Alt+S 急停")
         self.stop_b.setStyleSheet(
             "QLabel { background: rgba(190,56,70,0.28); color:#fda4af; border:1px solid rgba(248,113,113,0.58);"
             "border-radius:9px; padding:2px 8px; font-size:10.5px; font-weight:700; }"
         )
+        self.monitor_lbl = QLabel()
+        self.monitor_lbl.setStyleSheet("color:#7ee8fa; font-size:11px; border:none;")
+        hl.addWidget(self.monitor_lbl)
         hl.addWidget(self.stop_b)
         outer.addWidget(card)
 
@@ -764,7 +854,7 @@ class MiniScanPill(QWidget):
             scr = QApplication.primaryScreen().availableGeometry()
             self.move(scr.right() - self.width() - 18, scr.bottom() - self.height() - 18)
 
-    def show_bottom_right(self):
+    def show_bottom_right(self, exclude_from_capture: bool = True):
         scr = QApplication.primaryScreen().availableGeometry()
         self.adjustSize()
         self.move(scr.right() - self.width() - 18, scr.bottom() - self.height() - 18)
@@ -773,7 +863,7 @@ class MiniScanPill(QWidget):
         self.setWindowOpacity(self._cur_opacity)
         self.show()
         self.raise_()
-        _exclude_from_capture(self)
+        _exclude_from_capture(self, exclude_from_capture)
         _apply_click_through(self)
 
 
@@ -832,6 +922,7 @@ class _HudSignals(QWidget):
     chat_reply = pyqtSignal(dict)
     image_reply = pyqtSignal(dict)
     scan_progress = pyqtSignal(int, int, str)
+    loading_progress = pyqtSignal(str, int, int)
     scan_finished = pyqtSignal(dict)
     toast_sig = pyqtSignal(str, int)
     auth_needed = pyqtSignal()
@@ -843,6 +934,8 @@ class _HudSignals(QWidget):
     my_exps_ready = pyqtSignal(list)
     alert_sig = pyqtSignal(str, str)
     hotkey_stop = pyqtSignal()
+    hotkey_monitor = pyqtSignal()
+    chain_updated = pyqtSignal(dict)
     targets_ready = pyqtSignal(list)
 
 
@@ -887,6 +980,7 @@ class StoreCopilotHud(QWidget):
         self._cap_hidden_ev = threading.Event()
         self._exclude_ok = False
         self.scan_pill = MiniScanPill(self.stop_scan)
+        self.cursor_glow = ScanCursorGlow()
 
         self._scan_running = False
         self._scan_stop = threading.Event()
@@ -925,6 +1019,7 @@ class StoreCopilotHud(QWidget):
         self.sig.chat_reply.connect(self._on_chat_reply)
         self.sig.image_reply.connect(self._on_image_reply)
         self.sig.scan_progress.connect(self._on_scan_progress)
+        self.sig.loading_progress.connect(self._on_loading_progress)
         self.sig.scan_finished.connect(self._on_scan_finished)
         self.sig.toast_sig.connect(self.show_toast)
         self.sig.auth_needed.connect(self.prompt_access_code)
@@ -935,11 +1030,15 @@ class StoreCopilotHud(QWidget):
         self.sig.thumb_ready.connect(self._on_thumb_ready)
         self.sig.my_exps_ready.connect(self._show_my_exps_dialog)
         self.sig.alert_sig.connect(self._show_styled_alert)
+        self.short_cot_win = None
+        self._short_chain = {}
+        self.sig.chain_updated.connect(self._on_short_chain)
+        self.sig.hotkey_monitor.connect(self.toggle_short_chain_panel)
         self.sig.hotkey_stop.connect(self._on_hotkey_stop)
         self.sig.targets_ready.connect(self._on_targets_ready)
         self.cached_targets = list(self.cfg.get("cached_targets") or [])
         self._active_alerts = []
-        self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw, self._handle_esc_raw)
+        self._hotkey_mgr = GlobalHotkeyThread(self._handle_hotkey_raw, self._handle_esc_raw, self.sig.hotkey_monitor.emit)
         self._apply_stop_hotkey(self.cfg.get("stop_hotkey") or "Ctrl+Alt+S", silent=True)
 
         self._build_ui()
@@ -962,9 +1061,10 @@ class StoreCopilotHud(QWidget):
             init_x=140,
             init_y=560,
             on_click_cb=lambda ox, oy: self.sig.orb_clicked.emit(ox, oy),
+            exclude_from_capture=self._capture_excluded(),
         )
         self._setup_tray()
-        self._exclude_ok = _exclude_from_capture(self)
+        self._exclude_ok = _exclude_from_capture(self, self._capture_excluded())
 
         # Background polling timers
         self._hb_timer = QTimer(self)
@@ -1570,8 +1670,10 @@ class StoreCopilotHud(QWidget):
         self._bar_anim_prog = 0.0
         self.show()
         self.raise_()
-        if not self._exclude_ok:
-            self._exclude_ok = _exclude_from_capture(self)
+        if self._capture_excluded() and not self._exclude_ok:
+            self._exclude_ok = _exclude_from_capture(self, True)
+        elif not self._capture_excluded():
+            _exclude_from_capture(self, False)
         # Paint frame 0 directly (NO re-entrant processEvents!), then hide Orb asynchronously via WM_WAKE (<1ms)
         self.repaint()
         if hasattr(self, "orb") and self.orb:
@@ -2376,6 +2478,33 @@ class StoreCopilotHud(QWidget):
 
         threading.Thread(target=_w, daemon=True).start()
 
+    def _capture_excluded(self) -> bool:
+        return bool(self.cfg.get("exclude_from_capture", True))
+
+    def _apply_capture_exclusion(self):
+        excl = self._capture_excluded()
+        self._exclude_ok = _exclude_from_capture(self, excl) if excl else False
+        if not excl:
+            _exclude_from_capture(self, False)
+        if getattr(self, "orb", None):
+            self.orb.set_capture_excluded(excl)
+        if getattr(self, "scan_pill", None):
+            _exclude_from_capture(self.scan_pill, excl)
+            _apply_click_through(self.scan_pill)
+        if getattr(self, "cursor_glow", None):
+            _exclude_from_capture(self.cursor_glow, excl)
+            _apply_click_through(self.cursor_glow)
+        if getattr(self, "cot_win", None):
+            self.cot_win.set_capture_excluded(excl)
+        if getattr(self, "short_cot_win", None):
+            _exclude_from_capture(self.short_cot_win, excl)
+            _apply_click_through(self.short_cot_win)
+        for aw in list(getattr(self, "_active_alerts", [])):
+            try:
+                _exclude_from_capture(aw, excl)
+            except Exception:
+                pass
+
     def toggle_cot_panel(self):
         if self.cot_win is None:
             active_t = self._active_target()
@@ -2386,6 +2515,7 @@ class StoreCopilotHud(QWidget):
                 targets=self.cached_targets or [],
                 active_target_id=(active_t.get("id") if active_t else self.cfg.get("last_target_id")),
                 on_targets_updated=self._on_cot_targets_updated,
+                exclude_from_capture=self._capture_excluded(),
             )
             orig_hide = self.cot_win.hideEvent
 
@@ -2552,6 +2682,30 @@ class StoreCopilotHud(QWidget):
             lb.addWidget(i_incog)
             lb.addWidget(i_url)
 
+            # Temu store settings apply to all launch modes.
+            w_temu = QWidget()
+            temu_layout = QVBoxLayout(w_temu)
+            temu_layout.setContentsMargins(0, 0, 0, 0)
+            temu_layout.setSpacing(7)
+            i_temu_mode = QComboBox()
+            i_temu_mode.addItem("托管方式（未设置）", "")
+            for mode in ("全托管", "半托管"):
+                i_temu_mode.addItem(mode, mode)
+            i_temu_mode.setCurrentIndex(i_temu_mode.findData((existing or {}).get("temu_mode") or ""))
+            temu_layout.addWidget(i_temu_mode)
+            region_row = QHBoxLayout()
+            region_label = QLabel("运营区域")
+            region_label.setStyleSheet("color:#cbd5e1; font-size:12px; border:none;")
+            region_row.addWidget(region_label)
+            region_checks = []
+            for region in ("全球", "欧区", "美区"):
+                check = QCheckBox(region)
+                check.setStyleSheet(i_incog.styleSheet())
+                check.setChecked(region in ((existing or {}).get("temu_regions") or []))
+                region_row.addWidget(check)
+                region_checks.append(check)
+            temu_layout.addLayout(region_row)
+
             # ZiNiao panel
             w_zn = QWidget()
             lz = QVBoxLayout(w_zn)
@@ -2590,6 +2744,7 @@ class StoreCopilotHud(QWidget):
 
             def _sync_mode_panels():
                 m = i_mode.currentData()
+                w_temu.setVisible(i_plat.currentText().upper() == "TEMU")
                 w_br.setVisible(m == "browser")
                 w_zn.setVisible(m == "ziniao")
                 w_vp.setVisible(m == "vps")
@@ -2598,11 +2753,13 @@ class StoreCopilotHud(QWidget):
                 ed.adjustSize()
                 QTimer.singleShot(0, ed.adjustSize)
 
+            i_plat.currentIndexChanged.connect(_sync_mode_panels)
             i_mode.currentIndexChanged.connect(_sync_mode_panels)
             _sync_mode_panels()
 
             ed.content_lay.addWidget(i_name)
             ed.content_lay.addWidget(i_plat)
+            ed.content_lay.addWidget(w_temu)
             ed.content_lay.addWidget(i_mode)
             ed.content_lay.addWidget(w_br)
             ed.content_lay.addWidget(w_zn)
@@ -2629,6 +2786,9 @@ class StoreCopilotHud(QWidget):
                 "vps_target": i_vtgt.text().strip(),
                 "in_plan": int((existing or {}).get("in_plan", 0)),
             }
+            if payload["platform"].upper() == "TEMU":
+                payload["temu_mode"] = i_temu_mode.currentData() or ""
+                payload["temu_regions"] = [check.text() for check in region_checks if check.isChecked()]
             try:
                 with httpx.Client(timeout=8.0, trust_env=False) as c:
                     if existing and existing.get("id"):
@@ -2647,7 +2807,10 @@ class StoreCopilotHud(QWidget):
                     self.cfg["platform"] = saved["platform"]
                     save_config(self.cfg)
                     self._fill_platforms()
-                    self.show_toast(f"✅ 已保存店铺：{saved['name']}")
+                    if "temu_regions" in payload and "temu_regions" not in saved:
+                        self.show_toast("当前 NAS 版本未保存 Temu 托管方式和区域，请更新 NAS 服务")
+                    else:
+                        self.show_toast(f"✅ 已保存店铺：{saved['name']}")
                 else:
                     self.show_toast("⚠️ 保存店铺失败，请检查网络连接")
             except Exception as e:
@@ -2814,6 +2977,24 @@ class StoreCopilotHud(QWidget):
         dlg.content_lay.addWidget(i_code)
         dlg.content_lay.addWidget(i_name)
         dlg.content_lay.addLayout(hk_row)
+        monitor_row = QHBoxLayout()
+        monitor_row.addWidget(QLabel("短链监控热键："))
+        monitor_key = QLineEdit(self.cfg.get("monitor_hotkey") or "Ctrl+Alt+M")
+        monitor_key.setToolTip("巡检时按一次查看，再按一次隐藏")
+        monitor_row.addWidget(monitor_key, 1)
+        dlg.content_lay.addLayout(monitor_row)
+        chk_excl = QCheckBox("防截屏隐身（录屏演示时请取消勾选，鼠标穿透保持生效）")
+        chk_excl.setChecked(self._capture_excluded())
+        chk_excl.setToolTip(
+            "勾选：悬浮球、主胶囊、思维链与短链监控窗口对系统录屏和 AI 截屏完全隐身。\n"
+            "取消勾选：允许 OBS / 系统录屏正常录制客户端界面与短链监控窗，同时鼠标穿透始终开启，不影响底层点击。"
+        )
+        chk_excl.setStyleSheet(
+            "QCheckBox { color:#cbd5e1; font-size:11.5px; spacing:7px; padding:4px 2px; border:none; background:transparent; }"
+            "QCheckBox::indicator { width:15px; height:15px; border-radius:4px; border:1.5px solid rgba(100,196,228,0.75); background:rgba(12,20,30,0.92); }"
+            "QCheckBox::indicator:checked { background:#0ea5e9; border-color:#7ee8fa; }"
+        )
+        dlg.content_lay.addWidget(chk_excl)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             nas = i_nas.text().strip().rstrip("/")
             if nas and not nas.startswith(("http://", "https://")):
@@ -2826,19 +3007,29 @@ class StoreCopilotHud(QWidget):
             if not parse_hotkey_spec(new_hk):
                 self.show_toast(f"⚠️ 急停热键格式无效：{new_hk}（示例：Ctrl+Alt+S、F8、Pause）")
                 return
+            monitor_spec = monitor_key.text().strip() or "Ctrl+Alt+M"
+            monitor = parse_hotkey_spec(monitor_spec)
+            if not monitor or monitor[1] == 0x1B or monitor == parse_hotkey_spec(new_hk):
+                self.show_toast("监控热键请避开 Esc 和急停组合键，例如 Ctrl+Alt+M")
+                return
+            self.cfg["monitor_hotkey"] = monitor_spec
+            self.cfg["exclude_from_capture"] = bool(chk_excl.isChecked())
             self.cfg["nas_url"] = nas
             self.cfg["access_code"] = i_code.text().strip()
             self.cfg["operator"] = name
             self.cfg["stop_hotkey"] = new_hk
             self.cfg["configured"] = True
             save_config(self.cfg)
+            self._apply_capture_exclusion()
             hk_ok = self._apply_stop_hotkey(new_hk, silent=True)
             self._auth_error = False
             self._sync_nas_async()
             self._load_models_async()
             self._fetch_board_async()
-            if hk_ok:
-                self.show_toast(f"✅ 已保存配置（急停热键：{new_hk}）")
+            if hk_ok and not self._hotkey_mgr.monitor_ok:
+                self.show_toast(f"监控热键 {monitor_spec} 注册失败，请换一个组合键")
+            elif hk_ok:
+                self.show_toast(f"已保存配置（短链 {monitor_spec}，急停 {new_hk}）")
             else:
                 self.show_toast(f"⚠️ 配置已保存，但热键 {new_hk} 可能被其他软件占用，请换一个")
 
@@ -3348,9 +3539,22 @@ class StoreCopilotHud(QWidget):
     def _do_hide_for_cap(self):
         if self.state != "orb":
             self.hide()
+        # In recording mode (exclude_from_capture=False), briefly shield ALL floating overlays
+        # (short-chain window, bottom-right MiniScanPill, cursor glow) with WDA_EXCLUDEFROMCAPTURE
+        # for ONLY the ~50ms AI snapshot window -> 0 visual flicker, recorder still captures them,
+        # and AI sees 100% unobstructed webpage / Save-As buttons underneath!
+        if not self._capture_excluded():
+            for ov in (self.short_cot_win, self.scan_pill, self.cursor_glow):
+                if ov is not None and ov.isVisible():
+                    _exclude_from_capture(ov, True)
         self._cap_hidden_ev.set()
 
     def _do_show_after_cap(self):
+        if not self._capture_excluded():
+            for ov in (self.short_cot_win, self.scan_pill, self.cursor_glow):
+                if ov is not None and ov.isVisible():
+                    _exclude_from_capture(ov, False)
+                    _apply_click_through(ov)
         if self.state != "orb":
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
             self.show()
@@ -3386,6 +3590,7 @@ class StoreCopilotHud(QWidget):
             active_target = self._active_target()
             queue = [active_target] if active_target else [None]
 
+        self._short_chain = {}
         self._scan_running = True
         self._scan_stop.clear()
         self.scan_btn.setEnabled(False)
@@ -3399,8 +3604,9 @@ class StoreCopilotHud(QWidget):
         self._saved_orb_pos = (self.orb.x, self.orb.y) if self.orb else (140, 560)
         self._bar_anim_active = False
         self._drawer_anim_active = False
-        self.scan_pill.set_text(f"准备批量巡检（共 {len(queue)} 店）..." if is_batch else "正在查找目标浏览器窗口...")
-        self.scan_pill.show_bottom_right()
+        self.scan_pill.set_text(f"准备批量巡检（共 {len(queue)} 店）..." if is_batch else "准备加载资料库...")
+        self.scan_pill.show_bottom_right(self._capture_excluded())
+        self.cursor_glow.start(self._capture_excluded())
         self.state = "orb"
         self.drawer_widget.hide()
         self.bar_widget.hide()
@@ -3414,18 +3620,20 @@ class StoreCopilotHud(QWidget):
         model_name = self.mod_cb.currentText()
 
         def _hide_cap():
-            if self._exclude_ok:
+            if self._exclude_ok and self._capture_excluded():
                 return
-            if self.state != "orb":
+            need_shield = (self.state != "orb") or (not self._capture_excluded())
+            if need_shield:
                 self._cap_hidden_ev.clear()
                 self.sig.hide_for_cap.emit()
                 self._cap_hidden_ev.wait(timeout=0.4)
-                time.sleep(0.03)
+                time.sleep(0.05)
 
         def _show_cap():
-            if self._exclude_ok:
+            if self._exclude_ok and self._capture_excluded():
                 return
-            if self.state != "orb":
+            need_restore = (self.state != "orb") or (not self._capture_excluded())
+            if need_restore:
                 self.sig.show_after_cap.emit()
 
         def _worker():
@@ -3448,6 +3656,8 @@ class StoreCopilotHud(QWidget):
                         after_capture=_show_cap,
                         prefer_incognito=prefer_incog,
                         target=tgt,
+                        on_short_chain=self.sig.chain_updated.emit,
+                        on_loading=self.sig.loading_progress.emit,
                     )
                 except Exception as e:
                     res = {"ok": False, "reply": f"巡检异常：{e}"}
@@ -3482,6 +3692,8 @@ class StoreCopilotHud(QWidget):
                         after_capture=_show_cap,
                         prefer_incognito=bool(tgt.get("incognito")),
                         target=tgt,
+                        on_short_chain=self.sig.chain_updated.emit,
+                        on_loading=self.sig.loading_progress.emit,
                     )
                     if r_one.get("stopped"):
                         lines.append(f"⏹ {tname}（{plat}）：已手动急停")
@@ -3492,7 +3704,8 @@ class StoreCopilotHud(QWidget):
                     total_tasks += at
                     total_rems += ar
                     st_icon = "✅" if r_one.get("ok") else "⚠️"
-                    lines.append(f"{st_icon} {tname}（{plat}）：新增任务 {at} 条、提醒 {ar} 条")
+                    result = f"新增任务 {at} 条、提醒 {ar} 条" if r_one.get("ok") else r_one.get("reply", "巡检失败")
+                    lines.append(f"{st_icon} {tname}（{plat}）：{result}")
                 except Exception as e:
                     lines.append(f"⚠️ {tname}（{plat}）异常：{e}")
 
@@ -3510,7 +3723,9 @@ class StoreCopilotHud(QWidget):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_stop_hotkey(self, spec: str, silent: bool = False) -> bool:
-        ok = self._hotkey_mgr.start(spec)
+        monitor = self.cfg.get("monitor_hotkey") or "Ctrl+Alt+M"
+        ok = self._hotkey_mgr.start(spec, monitor)
+        self.scan_pill.monitor_lbl.setText(f"{monitor} 短链" if self._hotkey_mgr.monitor_ok else "监控键不可用")
         self.scan_pill.set_hotkey_label(spec if ok else "")
         if not silent:
             if ok:
@@ -3518,6 +3733,34 @@ class StoreCopilotHud(QWidget):
             else:
                 self.show_toast(f"⚠️ 急停热键 {spec} 注册失败（可能被占用）")
         return ok
+
+    def _on_short_chain(self, state: dict):
+        if self._scan_running:
+            self._short_chain = state
+            if self.short_cot_win and self.short_cot_win.isVisible():
+                self.short_cot_win.set_state(state)
+
+    def toggle_short_chain_panel(self):
+        if not self._scan_running:
+            return
+        if self.short_cot_win is None:
+            self.short_cot_win = LiveShortChainWindow()
+        panel = self.short_cot_win
+        if panel.isVisible():
+            panel.hide()
+            return
+        panel.set_state(self._short_chain)
+        _apply_click_through(panel)
+        if self._capture_excluded():
+            if not _exclude_from_capture(panel, True):
+                self.scan_pill.set_text("系统无法排除监控窗口截图，已暂停显示")
+                return
+        else:
+            _exclude_from_capture(panel, False)
+        panel.show()
+        panel.canvas.start_anim()
+        if self.cursor_glow.isVisible():
+            self.cursor_glow.raise_()
 
     def _handle_hotkey_raw(self):
         # Immediately trip the stop event from the hotkey thread so physical_agent halts with zero lag!
@@ -3550,7 +3793,24 @@ class StoreCopilotHud(QWidget):
         self.strip_lbl.setText("正在急停...")
         self.scan_pill.set_text("正在急停...")
 
+    def _on_loading_progress(self, name: str, completed: int, total: int):
+        pill = self.scan_pill
+        pill.monitor_lbl.hide()
+        if name:
+            pill.load_bar.setRange(0, total)
+            pill.load_bar.setValue(completed)
+            msg = f"加载中 {completed + 1}/{total} · {name}" if total else f"{name}加载中"
+        else:
+            pill.load_bar.setRange(0, 1)
+            pill.load_bar.setValue(1)
+            msg = f"已加载 {total} 份资料"
+        pill.load_bar.show()
+        self.strip_lbl.setText(msg)
+        pill.set_text(pill.lbl.fontMetrics().elidedText(msg, Qt.TextElideMode.ElideRight, 215))
+
     def _on_scan_progress(self, step: int, total: int, msg: str):
+        self.scan_pill.load_bar.hide()
+        self.scan_pill.monitor_lbl.show()
         prefix = f"[{step}/{total}] " if total else ""
         full_msg = prefix + msg
         self.strip_lbl.setText(full_msg)
@@ -3558,12 +3818,18 @@ class StoreCopilotHud(QWidget):
 
     def _on_scan_finished(self, res: dict):
         self._scan_running = False
+        self._short_chain = {}
+        if self.short_cot_win:
+            self.short_cot_win.hide()
         self.scan_btn.setEnabled(True)
         self.scan_btn.setText("▶ 巡检")
         self.stop_btn.hide()
         self.strip_visible = False
         self.strip_widget.hide()
+        self.cursor_glow.hide()
         self.scan_pill.hide()
+        self.scan_pill.load_bar.hide()
+        self.scan_pill.monitor_lbl.show()
         self._position_widgets()
         self.update()
         # Restore the Orb cleanly where it was before inspection started (non-blocking WM_WAKE)
@@ -3572,14 +3838,23 @@ class StoreCopilotHud(QWidget):
             self.orb.show_at(ox, oy)
         if res.get("auth_error"):
             self.prompt_access_code()
-        self.chat_msgs.append({"role": "ai", "text": res.get("reply") or "巡检完成！"})
+        added_t = int(res.get("added_tasks") or 0)
+        added_r = int(res.get("added_reminders") or 0)
+        reply_text = res.get("reply") or "巡检完成！"
+        count_lines = []
+        if "任务" not in reply_text:
+            count_lines.append(f"新增任务 {added_t} 条")
+        if "提醒" not in reply_text:
+            count_lines.append(f"新增提醒 {added_r} 条")
+        if count_lines:
+            reply_text += "\n本次" + "，".join(count_lines) + "。"
+        self.chat_msgs.append({"role": "ai", "text": reply_text})
         self._save_chat_history()
         self._notify_beep()
-        added_t = res.get("added_tasks", 0)
         summary_tip = (
-            f"已中止：{res.get('reply', '')[:60]}"
+            f"已中止：{res.get('reply', '')[:48]}｜新增任务 {added_t} 条，提醒 {added_r} 条"
             if res.get("stopped")
-            else (f"新增 {added_t} 条任务，点击桌面呼吸球查看完整报告。" if res.get("ok") else (res.get("reply", "巡检失败")[:80]))
+            else (f"新增任务 {added_t} 条，提醒 {added_r} 条，点击桌面呼吸球查看完整报告。" if res.get("ok") else (res.get("reply", "巡检失败")[:80]))
         )
         self._desktop_alert("🏁 巡检已结束" if res.get("ok") else "⚠️ 巡检未完成", summary_tip)
         if self.state == "drawer":
@@ -3714,10 +3989,13 @@ class StoreCopilotHud(QWidget):
         w.move(x, y)
 
         def _dismiss():
-            w.hide()
-            if w in self._active_alerts:
-                self._active_alerts.remove(w)
-            w.deleteLater()
+            try:
+                w.hide()
+                if w in self._active_alerts:
+                    self._active_alerts.remove(w)
+                w.deleteLater()
+            except RuntimeError:
+                pass
 
         ok.clicked.connect(_dismiss)
         xbtn.clicked.connect(_dismiss)
@@ -3725,7 +4003,7 @@ class StoreCopilotHud(QWidget):
         self._active_alerts.append(w)
         w.show()
         w.raise_()
-        _exclude_from_capture(w)
+        _exclude_from_capture(w, self._capture_excluded())
 
     # ── System Tray & Windows Startup Toggle ──
     def _autostart_cmd(self) -> str:
@@ -3806,11 +4084,14 @@ class StoreCopilotHud(QWidget):
 
     def close_app(self):
         self._scan_stop.set()
+        self.cursor_glow.close()
         if self.cot_win is not None:
             try:
                 self.cot_win.close()
             except Exception:
                 pass
+        if self.short_cot_win:
+            self.short_cot_win.close()
         if getattr(self, "_hotkey_mgr", None):
             self._hotkey_mgr.stop()
         if getattr(self, "tray", None):

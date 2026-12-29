@@ -87,6 +87,8 @@
     display: none; align-items: center; justify-content: center; z-index: 1000;
   }
   .modal-mask.open { display: flex; }
+  #confirmModal.warning .modal-box { border-color: var(--red); }
+  #confirmModal.warning #cfmTitle, #confirmModal.warning #cfmMsg { color: var(--red); font-weight: 700; }
   .modal-box {
     width: 520px; max-width: 92vw; background: var(--card); border: 1px solid rgba(56,189,248,.45);
     border-radius: 14px; padding: 20px; box-shadow: 0 20px 60px rgba(0,0,0,.6);
@@ -519,10 +521,12 @@
         <input id="np-thr" type="number" step="0.01" placeholder="补贴阈值" style="max-width:100px;" />
         <input id="np-amt" type="number" step="0.01" placeholder="补贴金额" style="max-width:100px;" />
         <input id="np-url" placeholder="商家后台地址（可选，如 https://...）" style="min-width:220px;" />
+        <textarea id="np-prompt" rows="2" placeholder="平台提示词（可选）" style="min-width:240px;resize:vertical;"></textarea>
+        <label style="align-self:center;"><input type="checkbox" id="np-readonly" style="width:auto;" checked onchange="changeReadOnly(this)" /> 只读防风险</label>
         <button class="btn" onclick="addPlatform()">新增平台</button>
       </div>
       <table>
-        <thead><tr><th>平台</th><th>仓储类型</th><th>佣金率</th><th>运费补贴（售价 < 阈值 时 + 金额）</th><th>商家后台地址（AI 直达）</th><th>规则备注（AI 参考）</th><th>状态 / 操作</th></tr></thead>
+        <thead><tr><th>平台</th><th>仓储类型</th><th>佣金率</th><th>运费补贴（售价 < 阈值 时 + 金额）</th><th>商家后台地址（AI 直达）</th><th>规则备注 / 平台提示词</th><th>状态 / 操作</th></tr></thead>
         <tbody id="platBody"></tbody>
       </table>
     </div>
@@ -1487,11 +1491,11 @@ async function loadAll() {
   }
 
   const platBody = document.getElementById('platBody');
-  if (platBody && !platBody.contains(document.activeElement) && DIRTY_PLATS.size === 0) {
+  if (platBody && !_cfmResolve && !platBody.contains(document.activeElement) && DIRTY_PLATS.size === 0) {
     const typeLabel = { '3pl': '三方海外仓 (3PL)', official: '官方仓 (FBA/WFS等)', hybrid: '混合仓' };
     ORIG_PLAT_SNAP = {};
     SERVER_PLATFORMS.forEach(p => {
-      ORIG_PLAT_SNAP[p.id] = `${p.commission_rate ?? 0}|${p.subsidy_threshold ?? 0}|${p.subsidy_amount ?? 0}|${(p.login_url || '').trim()}|${p.rule_note || ''}`;
+      ORIG_PLAT_SNAP[p.id] = `${p.commission_rate ?? 0}|${p.subsidy_threshold ?? 0}|${p.subsidy_amount ?? 0}|${(p.login_url || '').trim()}|${p.rule_note || ''}|${p.platform_prompt || ''}|${!!(p.read_only ?? true)}`;
     });
     platBody.innerHTML = SERVER_PLATFORMS.map(p => `
       <tr id="pr-row-${p.id}" style="${p.enabled ? '' : 'opacity:0.5;'}transition:background .15s;">
@@ -1500,8 +1504,11 @@ async function loadAll() {
         <td><input class="rule-in" id="pr-rate-${p.id}" type="number" step="0.01" value="${p.commission_rate ?? 0}" title="0.10 = 10%" oninput="markPlatDirty(${p.id})" /></td>
         <td style="white-space:nowrap;">售价 &lt; <input class="rule-in" id="pr-thr-${p.id}" type="number" step="0.01" value="${p.subsidy_threshold ?? 0}" oninput="markPlatDirty(${p.id})" /> 补 <input class="rule-in" id="pr-amt-${p.id}" type="number" step="0.01" value="${p.subsidy_amount ?? 0}" oninput="markPlatDirty(${p.id})" /></td>
         <td><input id="pr-url-${p.id}" value="${escHtml(p.login_url || '')}" placeholder="留空则由 AI 自主搜索入口" style="min-width:200px;" oninput="markPlatDirty(${p.id})" /></td>
-        <td><textarea id="pr-note-${p.id}" rows="2" placeholder="如：30天最低参考价红线、活动叠加限制" style="min-width:240px;resize:vertical;line-height:1.4;" oninput="markPlatDirty(${p.id})">${escHtml(p.rule_note || '')}</textarea></td>
+        <td><label for="pr-note-${p.id}">规则备注</label><br><textarea id="pr-note-${p.id}" rows="2" placeholder="如：30天最低参考价红线、活动叠加限制" style="min-width:240px;resize:vertical;line-height:1.4;" oninput="markPlatDirty(${p.id})">${escHtml(p.rule_note || '')}</textarea>
+          <br><label for="pr-prompt-${p.id}">平台提示词</label><br>
+          <textarea id="pr-prompt-${p.id}" rows="4" placeholder="仅在巡检本平台时使用" style="min-width:240px;resize:vertical;line-height:1.4;" oninput="markPlatDirty(${p.id})">${escHtml(p.platform_prompt || '')}</textarea></td>
         <td style="white-space:nowrap;">
+          <label><input type="checkbox" id="pr-readonly-${p.id}" style="width:auto;" ${(p.read_only ?? true) ? 'checked' : ''} onchange="changeReadOnly(this, ${p.id})" /> 只读防风险</label><br>
           <button id="pr-save-${p.id}" class="btn-sm btn-ghost" style="opacity:0.42;cursor:not-allowed;" disabled onclick="savePlatRule(${p.id})">保存规则</button>
           <button class="btn-sm btn-ghost" onclick="togglePlat(${p.id}, ${p.enabled ? 0 : 1})">${p.enabled ? '停用' : '启用'}</button>
           <button class="btn-sm btn-red" onclick="delPlat(${p.id})">删除</button>
@@ -1734,17 +1741,18 @@ let _lastScanDetail = null;
 function renderScanSteps(onlyWarn = false) {
   const d = _lastScanDetail;
   if (!d) return;
-  const list = (d.steps || []).filter(s => !onlyWarn || ['blocked_write', 'skip_oob', 'parse_end', 'wait_human'].includes(s.action));
+  const list = (d.steps || []).filter(s => !onlyWarn || ['blocked_write', 'blocked_uncertain', 'skip_oob', 'parse_end', 'wait_human'].includes(s.action));
   const box = document.getElementById('scanStepsBox');
   if (!box) return;
   box.innerHTML = list.map((s, i) => `
     <div class="step-row">
       <div class="step-n">${s.n ?? i + 1}</div>
       <div>
-        <b>${escHtml(s.page || '')}</b> <span class="badge ${s.action==='blocked_write'?'b-red':'b-blue'}">${escHtml(s.action || '')}</span> ${s.target ? escHtml(s.target) : ''} ${s.ts ? `<span class="muted" style="font-size:11px;margin-left:6px;">${escHtml(s.ts)}</span>` : ''}
+        <b>${escHtml(s.page || '')}</b> <span class="badge ${['blocked_write', 'blocked_uncertain'].includes(s.action)?'b-red':'b-blue'}">${escHtml(s.action || '')}</span> ${s.target ? escHtml(s.target) : ''} ${s.ts ? `<span class="muted" style="font-size:11px;margin-left:6px;">${escHtml(s.ts)}</span>` : ''}
         ${s.goal ? `<div class="muted" style="color:#67e8f9;font-size:11.5px;margin-top:3px;">🎯 阶段目标：${escHtml(s.goal)}</div>` : ''}
         ${s.findings ? `<div style="color:#e2f1fa;font-size:12px;margin-top:4px;background:rgba(14,165,201,0.08);border-left:2px solid #38d2ee;padding:4px 8px;border-radius:4px;">🔍 模型发现：${escHtml(s.findings)}</div>` : ''}
         ${s.reason ? `<div class="muted" style="margin-top:3px;">💭 决策理由：${escHtml(s.reason)}</div>` : ''}
+        ${s.review ? `<div class="muted" style="margin-top:3px;">只读复核：${escHtml(s.review)}</div>` : ''}
         ${s.raw_reply ? `<details style="margin-top:4px;"><summary class="muted" style="cursor:pointer;font-size:11px;color:#94a3b8;">📄 展开大模型原始返回</summary><pre style="margin-top:4px;padding:8px;background:rgba(8,14,22,0.85);border:1px solid var(--border);border-radius:6px;font-size:11px;color:#cbd5e1;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;">${escHtml(s.raw_reply)}</pre></details>` : ''}
         ${s.thumb_url ? `<img src="${escHtml(s.thumb_url)}" onclick="previewImg('${jsArg(s.thumb_url)}','步骤 #${s.n ?? i+1} 截图回放')" style="margin-top:6px;max-width:240px;border-radius:6px;border:1px solid var(--border);cursor:pointer;" />` : ''}
       </div>
@@ -1862,7 +1870,19 @@ const DIRTY_PLATS = new Set();
 let ORIG_PLAT_SNAP = {};
 function _platSnap(id) {
   const g = k => { const el = document.getElementById(`pr-${k}-${id}`); return el ? el.value : ''; };
-  return `${parseFloat(g('rate')) || 0}|${parseFloat(g('thr')) || 0}|${parseFloat(g('amt')) || 0}|${g('url').trim()}|${g('note')}`;
+  return `${parseFloat(g('rate')) || 0}|${parseFloat(g('thr')) || 0}|${parseFloat(g('amt')) || 0}|${g('url').trim()}|${g('note')}|${g('prompt')}|${document.getElementById(`pr-readonly-${id}`).checked}`;
+}
+async function changeReadOnly(box, id) {
+  if (!box.checked) {
+    box.checked = true;
+    const modal = document.getElementById('confirmModal');
+    modal.classList.add('warning');
+    const confirmed = await askConfirm('允许数据写入可能带来各类风险，请三思而行！', '⚠ 严重警告 · 关闭只读防风险');
+    modal.classList.remove('warning');
+    if (!confirmed) return;
+    box.checked = false;
+  }
+  if (id != null) markPlatDirty(id);
 }
 function markPlatDirty(id) {
   const dirty = _platSnap(id) !== (ORIG_PLAT_SNAP[id] || '');
@@ -1880,7 +1900,8 @@ function markPlatDirty(id) {
 }
 async function savePlatRule(id) {
   const g = k => document.getElementById(`pr-${k}-${id}`).value;
-  await fetch(`/api/platforms/${id}`, {
+  const snapshot = _platSnap(id);
+  const r = await fetch(`/api/platforms/${id}`, {
     method: 'PATCH', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
       commission_rate: parseFloat(g('rate')) || 0,
@@ -1888,12 +1909,15 @@ async function savePlatRule(id) {
       subsidy_amount: parseFloat(g('amt')) || 0,
       login_url: g('url').trim(),
       rule_note: g('note'),
+      platform_prompt: g('prompt').trim(),
+      read_only: document.getElementById(`pr-readonly-${id}`).checked,
     })
   });
-  ORIG_PLAT_SNAP[id] = _platSnap(id);
+  if (!r.ok) return toast('平台规则保存失败');
+  ORIG_PLAT_SNAP[id] = snapshot;
   DIRTY_PLATS.delete(id);
   markPlatDirty(id);
-  toast('平台规则已保存（利润核算立即按新规则计算）'); loadAll();
+  toast('平台规则已保存，下次巡检生效'); loadAll();
 }
 async function approveExp(id, approved) {
   await fetch(`/api/experiences/${id}`, {
@@ -2203,12 +2227,16 @@ async function addPlatform() {
       subsidy_threshold: parseFloat(document.getElementById('np-thr').value) || 0,
       subsidy_amount: parseFloat(document.getElementById('np-amt').value) || 0,
       login_url: document.getElementById('np-url').value.trim(),
+      platform_prompt: document.getElementById('np-prompt').value.trim(),
+      read_only: document.getElementById('np-readonly').checked,
     })
   });
   if (!r.ok) { const e = await r.json(); return toast(e.detail || '添加失败'); }
   document.getElementById('np-code').value = '';
   document.getElementById('np-label').value = '';
   document.getElementById('np-url').value = '';
+  document.getElementById('np-prompt').value = '';
+  document.getElementById('np-readonly').checked = true;
   toast(`平台 ${code} 已添加，全员终端启动时自动同步！`);
   loadAll();
 }

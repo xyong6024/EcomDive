@@ -249,12 +249,13 @@ def _apply_ulw_image(hwnd: int, pil_img: Image.Image, x: int, y: int):
 
 
 class TransparentOrbThread:
-    def __init__(self, init_x: int, init_y: int, on_click_cb):
+    def __init__(self, init_x: int, init_y: int, on_click_cb, exclude_from_capture: bool = True):
         self.x = init_x
         self.y = init_y
         self.size = 96
         self.badge_count = 3
         self.on_click_cb = on_click_cb
+        self._exclude_from_capture = bool(exclude_from_capture)
         self._q = queue.Queue()
         self._frames = []
         self._frame_idx = 0
@@ -289,6 +290,11 @@ class TransparentOrbThread:
 
     def update_badge(self, count: int):
         self._q.put(("badge", int(count)))
+        self._wake()
+
+    def set_capture_excluded(self, exclude: bool):
+        self._exclude_from_capture = bool(exclude)
+        self._q.put(("capture_exclude", self._exclude_from_capture))
         self._wake()
 
     def destroy(self):
@@ -357,6 +363,14 @@ class TransparentOrbThread:
                                 if item[1] != self.badge_count:
                                     self.badge_count = item[1]
                                     self._rebuild_frames()
+                            elif cmd == "capture_exclude":
+                                try:
+                                    u = ctypes.WinDLL("user32", use_last_error=True)
+                                    u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+                                    u.SetWindowDisplayAffinity.restype = wintypes.BOOL
+                                    u.SetWindowDisplayAffinity(wintypes.HWND(hwnd), 0x00000011 if item[1] else 0x00000000)
+                                except Exception:
+                                    pass
                             elif cmd == "destroy":
                                 user32.DestroyWindow(hwnd)
                                 return 0
@@ -389,12 +403,12 @@ class TransparentOrbThread:
             None, None, hinst, None,
         )
         self._hwnd = hwnd or 0
-        # Exclude Orb from screenshots (Windows 10 2004+): visible to human eyes, invisible to capture!
+        # Exclude Orb from screenshots when enabled (WDA_EXCLUDEFROMCAPTURE=0x11 vs WDA_NONE=0x00)
         try:
             u = ctypes.WinDLL("user32", use_last_error=True)
             u.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
             u.SetWindowDisplayAffinity.restype = wintypes.BOOL
-            u.SetWindowDisplayAffinity(wintypes.HWND(self._hwnd), 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
+            u.SetWindowDisplayAffinity(wintypes.HWND(self._hwnd), 0x00000011 if self._exclude_from_capture else 0x00000000)
         except Exception:
             pass
         _apply_ulw_image(hwnd, self._frames[0], self.x, self.y)
